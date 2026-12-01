@@ -618,6 +618,174 @@ func TestIsErrTokenExpired(t *testing.T) {
 	require.False(t, IsErrTokenExpired(fmt.Errorf("other error")))
 }
 
+func TestJwtTokenPurposeAndRotation(t *testing.T) {
+	withTestJwtConfig(t, &JwtConfig{AtDuration: time.Minute, RtDuration: time.Hour, Secret: "test-purpose-secret"})
+	svr := &httpd{jwtCache: NewJwtCache()}
+	access, refresh, refreshClaim, err := svr.issueAccessToken("sys")
+	require.NoError(t, err)
+	svr.jwtCache.SetRefreshTokenUntil(refreshClaim.Audience[1], refresh, refreshClaim.ExpiresAt.Time)
+
+	router := gin.New()
+	router.GET("/web/api/term/:term_id/data", svr.handleTermData)
+	router.GET("/web/api/console/:console_id/data", svr.handleConsoleData)
+	web := router.Group("/web/api", svr.handleJwtToken)
+	web.GET("/protected", func(ctx *gin.Context) { ctx.Status(http.StatusNoContent) })
+	web.POST("/relogin", svr.handleReLogin)
+	web.POST("/logout", svr.handleLogout)
+
+	request := func(method, path, bearer, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	require.Equal(t, http.StatusNoContent, request(http.MethodGet, "/web/api/protected", access, "").Code)
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodGet, "/web/api/protected", refresh, "").Code)
+	for _, path := range []string{"/web/api/term/1/data?token=", "/web/api/console/1/data?token="} {
+		require.Equal(t, http.StatusUnauthorized, request(http.MethodGet, path+url.QueryEscape(refresh), access, "").Code)
+	}
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/web/api/relogin", access, `{"refreshToken":"`+access+`"}`).Code)
+	legacy := NewClaim("sys")
+	legacy.Audience = nil
+	legacyToken, err := SignTokenWithClaim(legacy)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodGet, "/web/api/protected", legacyToken, "").Code)
+
+	expired := NewClaim("sys")
+	expired.ExpiresAt = jwt.NewNumericDate(time.Now().Add(-time.Minute))
+	expiredAccess, err := SignTokenWithClaim(expired)
+	require.NoError(t, err)
+	expiredRefresh := NewClaimForRefresh(expired)
+	expiredRefresh.ExpiresAt = expired.ExpiresAt
+	expiredRefreshToken, err := SignTokenWithClaim(expiredRefresh)
+	require.NoError(t, err)
+	body := `{"refreshToken":"` + refresh + `"}`
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/web/api/relogin", expiredRefreshToken, body).Code)
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/web/api/relogin", access, `{"refreshToken":"`+expiredRefreshToken+`"}`).Code)
+	expired.NotBefore = jwt.NewNumericDate(time.Now().Add(time.Hour))
+	notYetValid, err := SignTokenWithClaim(expired)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/web/api/relogin", notYetValid, body).Code)
+	parts := strings.Split(expiredAccess, ".")
+	parts[2] = strings.Repeat("a", len(parts[2]))
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/web/api/relogin", strings.Join(parts, "."), body).Code)
+
+	const attempts = 8
+	results := make(chan *httptest.ResponseRecorder, attempts)
+	var wg sync.WaitGroup
+	for range attempts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results <- request(http.MethodPost, "/web/api/relogin", expiredAccess, body)
+		}()
+	}
+	wg.Wait()
+	close(results)
+	var rotated ReLoginRsp
+	successes := 0
+	for result := range results {
+		if result.Code == http.StatusOK {
+			successes++
+			require.NoError(t, json.Unmarshal(result.Body.Bytes(), &rotated))
+		} else {
+			require.Equal(t, http.StatusUnauthorized, result.Code)
+		}
+	}
+	require.Equal(t, 1, successes)
+	require.NotEmpty(t, rotated.RefreshToken)
+	newClaim := NewClaimEmpty()
+	verified, err := VerifyTokenWithClaim(rotated.RefreshToken, newClaim)
+	require.NoError(t, err)
+	require.True(t, verified)
+	require.Equal(t, refreshClaim.Audience[1], newClaim.Audience[1])
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/web/api/relogin", access, body).Code)
+	rotatedBody := `{"refreshToken":"` + rotated.RefreshToken + `"}`
+	require.Equal(t, http.StatusOK, request(http.MethodPost, "/web/api/logout", rotated.AccessToken, rotatedBody).Code)
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/web/api/relogin", rotated.AccessToken, rotatedBody).Code)
+	require.Equal(t, http.StatusNoContent, request(http.MethodGet, "/web/api/protected", rotated.AccessToken, "").Code)
+}
+
+func TestJwtLogoutRevokesRotatedSession(t *testing.T) {
+	withTestJwtConfig(t, &JwtConfig{AtDuration: time.Minute, RtDuration: time.Hour, Secret: "test-logout-secret"})
+	svr := &httpd{jwtCache: NewJwtCache()}
+	router := gin.New()
+	web := router.Group("/web/api", svr.handleJwtToken)
+	web.POST("/relogin", svr.handleReLogin)
+	web.POST("/logout", svr.handleLogout)
+
+	issue := func() (string, string, Claim) {
+		access, refresh, claim, err := svr.issueAccessToken("sys")
+		require.NoError(t, err)
+		svr.jwtCache.SetRefreshTokenUntil(claim.Audience[1], refresh, claim.ExpiresAt.Time)
+		return access, refresh, claim
+	}
+	request := func(path, access, refresh string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"refreshToken":%q}`, refresh)
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+access)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	access, refresh, claim := issue()
+	otherAccess, otherRefresh, _ := issue()
+	rotated := request("/web/api/relogin", access, refresh)
+	require.Equal(t, http.StatusOK, rotated.Code, rotated.Body.String())
+	var rsp ReLoginRsp
+	require.NoError(t, json.Unmarshal(rotated.Body.Bytes(), &rsp))
+	require.Equal(t, http.StatusOK, request("/web/api/logout", access, refresh).Code)
+	require.Equal(t, http.StatusUnauthorized, request("/web/api/relogin", rsp.AccessToken, rsp.RefreshToken).Code)
+	require.Equal(t, http.StatusOK, request("/web/api/relogin", otherAccess, otherRefresh).Code)
+
+	access, refresh, claim = issue()
+	rotated = request("/web/api/relogin", access, refresh)
+	require.Equal(t, http.StatusOK, rotated.Code, rotated.Body.String())
+	require.NoError(t, json.Unmarshal(rotated.Body.Bytes(), &rsp))
+	claim.ExpiresAt = jwt.NewNumericDate(time.Now().Add(-time.Minute))
+	expired, err := SignTokenWithClaim(claim)
+	require.NoError(t, err)
+	forged, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claim).SignedString([]byte("different-secret"))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, request("/web/api/logout", access, forged).Code)
+	require.Equal(t, http.StatusOK, request("/web/api/logout", otherAccess, expired).Code)
+	rotated = request("/web/api/relogin", rsp.AccessToken, rsp.RefreshToken)
+	require.Equal(t, http.StatusOK, rotated.Code, rotated.Body.String())
+	require.NoError(t, json.Unmarshal(rotated.Body.Bytes(), &rsp))
+	require.Equal(t, http.StatusOK, request("/web/api/logout", access, expired).Code)
+	require.Equal(t, http.StatusUnauthorized, request("/web/api/relogin", rsp.AccessToken, rsp.RefreshToken).Code)
+
+	access, refresh, _ = issue()
+	require.Equal(t, http.StatusOK, request("/web/api/logout", access, refresh).Code)
+	require.Equal(t, http.StatusUnauthorized, request("/web/api/relogin", access, refresh).Code)
+
+	for range 32 {
+		access, refresh, claim := issue()
+		start := make(chan struct{})
+		refreshResult := make(chan *httptest.ResponseRecorder, 1)
+		logoutResult := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			<-start
+			refreshResult <- request("/web/api/relogin", access, refresh)
+		}()
+		go func() {
+			<-start
+			logoutResult <- request("/web/api/logout", access, refresh)
+		}()
+		close(start)
+		refreshResponse, logoutResponse := <-refreshResult, <-logoutResult
+		require.Contains(t, []int{http.StatusOK, http.StatusUnauthorized}, refreshResponse.Code)
+		require.Equal(t, http.StatusOK, logoutResponse.Code)
+		_, found := svr.jwtCache.GetRefreshToken(claim.Audience[1])
+		require.False(t, found)
+	}
+}
+
 func TestMaskLogQueryToken(t *testing.T) {
 	require.Equal(t, "", maskLogQueryToken(""))
 	require.Equal(t, "token=****", maskLogQueryToken("token=nt_abc123"))

@@ -57,19 +57,23 @@ type AuthServer interface {
 }
 
 type JwtCacheValue struct {
-	Rt   string
-	When time.Time
+	Rt        string
+	When      time.Time
+	ExpiresAt time.Time
 }
 
 type JwtCache interface {
 	SetRefreshToken(id string, rt string)
+	SetRefreshTokenUntil(id string, rt string, expiresAt time.Time)
 	GetRefreshToken(id string) (string, bool)
 	RemoveRefreshToken(id string)
+	ReplaceRefreshToken(id string, rt string, newID string, newRT string, expiresAt time.Time) bool
 }
 
 type jwtMemCache struct {
-	rtTable map[string]*JwtCacheValue
-	rtLock  sync.RWMutex
+	rtTable   map[string]*JwtCacheValue
+	rtLock    sync.Mutex
+	nextPrune time.Time
 }
 
 func NewJwtCache() JwtCache {
@@ -79,29 +83,71 @@ func NewJwtCache() JwtCache {
 }
 
 func (svr *jwtMemCache) SetRefreshToken(id string, rt string) {
+	svr.SetRefreshTokenUntil(id, rt, time.Time{})
+}
+
+func (svr *jwtMemCache) pruneExpired(now time.Time) {
+	if now.Before(svr.nextPrune) {
+		return
+	}
+	for id, value := range svr.rtTable {
+		if !value.ExpiresAt.IsZero() && !now.Before(value.ExpiresAt) {
+			delete(svr.rtTable, id)
+		}
+	}
+	svr.nextPrune = now.Add(time.Minute)
+}
+
+func (svr *jwtMemCache) SetRefreshTokenUntil(id string, rt string, expiresAt time.Time) {
 	svr.rtLock.Lock()
 	defer svr.rtLock.Unlock()
+	now := time.Now()
+	svr.pruneExpired(now)
 	svr.rtTable[id] = &JwtCacheValue{
-		Rt:   rt,
-		When: time.Now(),
+		Rt:        rt,
+		When:      now,
+		ExpiresAt: expiresAt,
 	}
 }
 
 func (svr *jwtMemCache) GetRefreshToken(id string) (string, bool) {
-	svr.rtLock.RLock()
-	defer svr.rtLock.RUnlock()
+	svr.rtLock.Lock()
+	defer svr.rtLock.Unlock()
+	now := time.Now()
+	svr.pruneExpired(now)
 	val, ok := svr.rtTable[id]
-	if val != nil {
-		return val.Rt, ok
-	} else {
-		return "", ok
+	if !ok || val == nil {
+		return "", false
 	}
+	if !val.ExpiresAt.IsZero() && !now.Before(val.ExpiresAt) {
+		delete(svr.rtTable, id)
+		return "", false
+	}
+	return val.Rt, true
 }
 
 func (svr *jwtMemCache) RemoveRefreshToken(id string) {
 	svr.rtLock.Lock()
 	defer svr.rtLock.Unlock()
+	svr.pruneExpired(time.Now())
 	delete(svr.rtTable, id)
+}
+
+func (svr *jwtMemCache) ReplaceRefreshToken(id string, rt string, newID string, newRT string, expiresAt time.Time) bool {
+	svr.rtLock.Lock()
+	defer svr.rtLock.Unlock()
+	now := time.Now()
+	svr.pruneExpired(now)
+	value, ok := svr.rtTable[id]
+	if !ok || value.Rt != rt || (!value.ExpiresAt.IsZero() && !now.Before(value.ExpiresAt)) {
+		if ok && !value.ExpiresAt.IsZero() && !now.Before(value.ExpiresAt) {
+			delete(svr.rtTable, id)
+		}
+		return false
+	}
+	delete(svr.rtTable, id)
+	svr.rtTable[newID] = &JwtCacheValue{Rt: newRT, When: now, ExpiresAt: expiresAt}
+	return true
 }
 
 type JwtConfig struct {
@@ -222,6 +268,12 @@ var idgen = uuid.NewGen()
 
 type Claim = *jwt.RegisteredClaims
 
+const (
+	jwtAccessAudience  = "machbase-neo:access"
+	jwtRefreshAudience = "machbase-neo:refresh"
+	jwtSessionPrefix   = "machbase-neo:session:"
+)
+
 func NewClaimEmpty() Claim {
 	return &jwt.RegisteredClaims{}
 }
@@ -231,6 +283,7 @@ func NewClaim(loginName string) Claim {
 	claim := &jwt.RegisteredClaims{
 		Issuer:    "machbase-neo",
 		Subject:   loginName,
+		Audience:  jwt.ClaimStrings{jwtAccessAudience},
 		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtConf.AtDuration)),
 		NotBefore: jwt.NewNumericDate(time.Now()),
 		IssuedAt:  jwt.NewNumericDate(time.Now()),
@@ -241,6 +294,10 @@ func NewClaim(loginName string) Claim {
 
 func NewClaimForRefresh(claim Claim) Claim {
 	c := NewClaim(claim.Subject)
+	c.Audience = jwt.ClaimStrings{jwtRefreshAudience}
+	if len(claim.Audience) == 2 && strings.HasPrefix(claim.Audience[1], jwtSessionPrefix) {
+		c.Audience = append(c.Audience, claim.Audience[1])
+	}
 	c.ExpiresAt = jwt.NewNumericDate(time.Now().Add(jwtConf.RtDuration))
 	return c
 }
