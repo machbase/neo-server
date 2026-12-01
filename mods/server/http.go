@@ -59,16 +59,17 @@ func NewHttp(options ...HttpOption) (*httpd, error) {
 }
 
 type httpd struct {
-	log   logging.Log
-	alive bool
+	log logging.Log
 
 	listenAddresses []string
 	enableTokenAuth atomic.Bool // read per-request; safe to flip at runtime
 	mqttWsHandler   func(*gin.Context)
 
-	httpServer *http.Server
-	listeners  []net.Listener
-	jwtCache   JwtCache
+	lifecycleMu sync.Mutex
+	httpServer  *http.Server
+	listeners   []net.Listener
+	connections *httpConnections
+	jwtCache    JwtCache
 
 	authServer        *Server
 	serviceController *service.Controller
@@ -284,7 +285,11 @@ func WithHttpPathMap(name string, realPath string) HttpOption {
 }
 
 func (svr *httpd) Start() error {
-	svr.alive = true
+	svr.lifecycleMu.Lock()
+	defer svr.lifecycleMu.Unlock()
+	if svr.httpServer != nil {
+		return errors.New("HTTP server is already started")
+	}
 
 	if svr.debugMode {
 		gin.SetMode(gin.DebugMode)
@@ -296,10 +301,27 @@ func (svr *httpd) Start() error {
 		spi.SetPrometheusBearerToken(svr.statzToken)
 	}
 
-	var connContext func(context.Context, net.Conn) context.Context
-	if runtime.GOOS != "windows" {
-		connContext = func(ctx context.Context, c net.Conn) context.Context {
-			if tcpCon, ok := c.(*net.TCPConn); ok && tcpCon != nil {
+	listeners := make([]net.Listener, 0, len(svr.listenAddresses))
+	for _, listen := range svr.listenAddresses {
+		lsnr, err := util.MakeListener(listen)
+		if err != nil {
+			for _, opened := range listeners {
+				if closeErr := opened.Close(); closeErr != nil {
+					svr.log.Warnf("HTTP listener rollback: %s", closeErr)
+				}
+			}
+			return fmt.Errorf("cannot start with failed listener %q: %w", listen, err)
+		}
+		listeners = append(listeners, lsnr)
+	}
+
+	connections := newHTTPConnections(svr.log)
+	connContext := func(ctx context.Context, c net.Conn) context.Context {
+		if runtime.GOOS != "windows" {
+			if tracked, ok := c.(*trackedHTTPConn); ok {
+				c = tracked.Conn
+			}
+			if tcpCon, ok := c.(*net.TCPConn); ok {
 				tcpCon.SetNoDelay(true)
 				if svr.keepAlive > 0 {
 					tcpCon.SetKeepAlive(true)
@@ -315,39 +337,78 @@ func (svr *httpd) Start() error {
 					tcpCon.SetWriteBuffer(svr.writeBufSize)
 				}
 			}
-			return ctx
 		}
+		return context.WithValue(ctx, httpShutdownContextKey{}, connections.ctx)
 	}
-	svr.httpServer = &http.Server{
+	httpServer := &http.Server{
 		ConnContext: connContext,
+		ConnState:   connections.connState,
+		Handler:     connections.handler(svr.Router()),
 	}
-	router := svr.Router()
-	svr.httpServer.Handler = router
-
-	for _, listen := range svr.listenAddresses {
-		lsnr, err := util.MakeListener(listen)
-		if err != nil {
-			return fmt.Errorf("cannot start with failed listener, %s", err.Error())
-		}
-		svr.listeners = append(svr.listeners, lsnr)
-		go svr.httpServer.Serve(lsnr)
-		svr.log.Infof("HTTP Listen %s", listen)
+	svr.httpServer = httpServer
+	svr.listeners = listeners
+	svr.connections = connections
+	for i, lsnr := range listeners {
+		go svr.serveHTTP(httpServer, &trackedHTTPListener{Listener: lsnr, connections: connections})
+		svr.log.Infof("HTTP Listen %s", svr.listenAddresses[i])
 	}
 	return nil
 }
 
+func (svr *httpd) serveHTTP(server *http.Server, listener net.Listener) {
+	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		svr.log.Errorf("HTTP listener %s failed: %s", listener.Addr(), err)
+	}
+}
+
 func (svr *httpd) Stop() {
+	svr.lifecycleMu.Lock()
+	defer svr.lifecycleMu.Unlock()
 	if svr.httpServer == nil {
 		return
 	}
 	svr.log.Infof("gracefully stopping server")
-	ctx, cancelFunc := context.WithTimeout(context.Background(), 3*time.Second)
-	svr.httpServer.Shutdown(ctx)
-	cancelFunc()
-	svr.httpServer.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	closed := svr.connections.stop()
+	if err := svr.httpServer.Shutdown(ctx); err != nil {
+		svr.log.Warnf("HTTP graceful shutdown: %s", err)
+	}
+	for _, listener := range svr.listeners {
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			svr.log.Warnf("HTTP listener close: %s", err)
+		}
+	}
+	closeDone := make(chan struct{})
+	go func(server *http.Server) {
+		defer close(closeDone)
+		if err := server.Close(); err != nil {
+			svr.log.Warnf("HTTP server close: %s", err)
+		}
+	}(svr.httpServer)
+	select {
+	case <-closeDone:
+	case <-ctx.Done():
+		svr.log.Warnf("HTTP server close did not finish: %s", ctx.Err())
+	}
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		svr.log.Warnf("HTTP upgraded connections did not close: %s", ctx.Err())
+	}
+	select {
+	case <-svr.connections.idle:
+	case <-ctx.Done():
+		svr.log.Warnf("HTTP handlers did not finish: %s", ctx.Err())
+	}
+	svr.httpServer = nil
+	svr.listeners = nil
+	svr.connections = nil
 }
 
 func (svr *httpd) AdvertiseAddress() string {
+	svr.lifecycleMu.Lock()
+	defer svr.lifecycleMu.Unlock()
 	for _, addr := range svr.listeners {
 		if strAddr := addr.Addr().String(); strAddr == "" {
 			continue
@@ -1356,7 +1417,13 @@ func (svr *httpd) handleTermData(ctx *gin.Context) {
 		termLoginName = "sys as " + low
 	}
 
-	term, err := NewWebTerm(termAddress, userShell, termLoginName)
+	termCtx, cancelTerm := context.WithCancel(ctx.Request.Context())
+	defer cancelTerm()
+	if shutdownCtx, ok := ctx.Request.Context().Value(httpShutdownContextKey{}).(context.Context); ok {
+		stopCancel := context.AfterFunc(shutdownCtx, cancelTerm)
+		defer stopCancel()
+	}
+	term, err := newWebTerm(termCtx, termAddress, userShell, termLoginName)
 	if err != nil {
 		svr.log.Warnf("term conn %s", err.Error())
 		ctx.String(http.StatusBadGateway, err.Error())
@@ -1648,6 +1715,10 @@ type WebTerm struct {
 }
 
 func NewWebTerm(hostPort string, userShell string, user string) (*WebTerm, error) {
+	return newWebTerm(context.Background(), hostPort, userShell, user)
+}
+
+func newWebTerm(ctx context.Context, hostPort string, userShell string, user string) (*WebTerm, error) {
 	var loginString string
 	if len(userShell) > 0 {
 		loginString = fmt.Sprintf("%s:%s", user, userShell)
@@ -1659,7 +1730,13 @@ func NewWebTerm(hostPort string, userShell string, user string) (*WebTerm, error
 	if err != nil {
 		return nil, fmt.Errorf("NewTerm signer, %s", err.Error())
 	}
-	conn, err := ssh.Dial("tcp", hostPort, &ssh.ClientConfig{
+	rawConn, err := (&net.Dialer{}).DialContext(ctx, "tcp", hostPort)
+	if err != nil {
+		return nil, fmt.Errorf("NewTerm dial, %s", err.Error())
+	}
+	stopCancel := context.AfterFunc(ctx, func() { rawConn.Close() })
+	defer stopCancel()
+	clientConn, chans, reqs, err := ssh.NewClientConn(rawConn, hostPort, &ssh.ClientConfig{
 		User: loginString,
 		Auth: []ssh.AuthMethod{
 			ssh.PublicKeys(signer),
@@ -1667,13 +1744,20 @@ func NewWebTerm(hostPort string, userShell string, user string) (*WebTerm, error
 		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error { return nil },
 	})
 	if err != nil {
+		rawConn.Close()
 		return nil, fmt.Errorf("NewTerm dial, %s", err.Error())
 	}
+	conn := ssh.NewClient(clientConn, chans, reqs)
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			conn.Close()
+		}
+	}()
 
 	// Creating a session from the connection
 	session, err := conn.NewSession()
 	if err != nil {
-		conn.Close()
 		return nil, fmt.Errorf("NewTerm new session, %s", err.Error())
 	}
 	term := &WebTerm{
@@ -1716,6 +1800,10 @@ func NewWebTerm(hostPort string, userShell string, user string) (*WebTerm, error
 		return nil, fmt.Errorf("NewTerm shell, %s", err.Error())
 	}
 
+	if !stopCancel() {
+		return nil, fmt.Errorf("NewTerm canceled: %w", ctx.Err())
+	}
+	succeeded = true
 	return term, nil
 }
 
