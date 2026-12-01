@@ -4839,6 +4839,86 @@ func RunJsonRpcTest(t *testing.T, accessToken string, tc JsonRpcTestCase) {
 	})
 }
 
+func TestHttpRPCCancellationAndScope(t *testing.T) {
+	controller := &service.Controller{}
+	type observed struct {
+		user    string
+		request httpRPCRequest
+		value   any
+	}
+	started := make(chan observed, 1)
+	release := make(chan struct{})
+	defer close(release)
+	type contextKey struct{}
+	controller.RegisterJsonRpcHandler("test.cancel", func(ctx context.Context) error {
+		scope, err := modelUserScopeFromContext(ctx)
+		if err != nil {
+			return err
+		}
+		request, _ := ctx.Value(httpRPCRequestKey{}).(httpRPCRequest)
+		started <- observed{user: scope.User, request: request, value: ctx.Value(contextKey{})}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-release:
+			return errors.New("test released")
+		}
+	})
+	svr := &httpd{log: logging.GetLog("test-http-rpc"), serviceController: controller}
+	router := gin.New()
+	router.POST("/rpc", func(c *gin.Context) {
+		c.Set("api-token-authenticated", true)
+		c.Set("api-token-user", "alice")
+		svr.handleHttpRpc(c)
+	})
+	parent := context.WithValue(context.Background(), contextKey{}, "request value")
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, "/rpc", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"test.cancel","params":[]}`)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "198.51.100.10:12345"
+	recorder := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		router.ServeHTTP(recorder, req)
+	}()
+	select {
+	case got := <-started:
+		require.Equal(t, "alice", got.user)
+		require.Equal(t, "198.51.100.10", got.request.remoteIP)
+		require.False(t, got.request.authenticated)
+		require.Equal(t, "request value", got.value)
+	case <-time.After(time.Second):
+		t.Fatal("RPC handler did not start")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("RPC handler did not stop")
+	}
+	require.Contains(t, recorder.Body.String(), "context canceled")
+}
+
+func TestHttpRPCRejectsRemoteShutdownWithJWT(t *testing.T) {
+	controller := &service.Controller{}
+	server := &Server{}
+	controller.RegisterJsonRpcHandler("server.shutdown", server.Shutdown)
+	svr := &httpd{log: logging.GetLog("test-http-rpc"), serviceController: controller}
+	router := gin.New()
+	router.POST("/rpc", func(c *gin.Context) {
+		c.Set("jwt-claim", &jwt.RegisteredClaims{Subject: "alice"})
+		svr.handleHttpRpc(c)
+	})
+	req := httptest.NewRequest(http.MethodPost, "/rpc", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"server.shutdown","params":[]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "198.51.100.10:12345"
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+	require.Contains(t, recorder.Body.String(), "remote shutdown not allowed")
+}
+
 func TestBuildRpcCallParams(t *testing.T) {
 	type rpcPayload struct {
 		Count int    `json:"count"`

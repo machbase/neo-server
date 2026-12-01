@@ -238,7 +238,7 @@ func (s *Backupd) handleArchive(ctx *gin.Context) {
 		return
 	}
 
-	conn, err := connectDefault(ctx)
+	conn, err := connectDefault(ctx.Request.Context())
 	if err != nil {
 		rsp["reason"] = err.Error()
 		rsp["elapse"] = time.Since(tick).String()
@@ -327,7 +327,8 @@ func (s *Backupd) handleArchives(ctx *gin.Context) {
 		return
 	}
 
-	conn, err := connectDefault(ctx)
+	requestCtx := ctx.Request.Context()
+	conn, err := connectDefault(requestCtx)
 	if err != nil {
 		rsp["reason"] = err.Error()
 		rsp["elapse"] = time.Since(tick).String()
@@ -336,7 +337,7 @@ func (s *Backupd) handleArchives(ctx *gin.Context) {
 	}
 	defer conn.Close()
 
-	rows, err := conn.QueryContext(ctx, "SELECT PATH, MOUNTDB FROM V$STORAGE_MOUNT_DATABASES")
+	rows, err := conn.QueryContext(requestCtx, "SELECT PATH, MOUNTDB FROM V$STORAGE_MOUNT_DATABASES")
 	if err != nil {
 		rsp["reason"] = err.Error()
 		rsp["elapse"] = time.Since(tick).String()
@@ -439,7 +440,8 @@ func (s *Backupd) handleMount(ctx *gin.Context) {
 		sqlText = strings.ReplaceAll(sqlText, "\\", "\\\\")
 	}
 
-	conn, err := connectDefault(ctx)
+	requestCtx := ctx.Request.Context()
+	conn, err := connectDefault(requestCtx)
 	if err != nil {
 		rsp["reason"] = err.Error()
 		rsp["elapse"] = time.Since(tick).String()
@@ -448,7 +450,7 @@ func (s *Backupd) handleMount(ctx *gin.Context) {
 	}
 	defer conn.Close()
 
-	_, err = conn.ExecContext(ctx, sqlText)
+	_, err = conn.ExecContext(requestCtx, sqlText)
 	if err != nil {
 		rsp["reason"] = err.Error()
 		rsp["elapse"] = time.Since(tick).String()
@@ -474,7 +476,8 @@ func (s *Backupd) handleUnmount(ctx *gin.Context) {
 		return
 	}
 
-	conn, err := connectDefault(ctx)
+	requestCtx := ctx.Request.Context()
+	conn, err := connectDefault(requestCtx)
 	if err != nil {
 		rsp["reason"] = err.Error()
 		rsp["elapse"] = time.Since(tick).String()
@@ -484,7 +487,7 @@ func (s *Backupd) handleUnmount(ctx *gin.Context) {
 	defer conn.Close()
 
 	sqlText := fmt.Sprintf("UNMOUNT DATABASE '%s'", name)
-	_, err = conn.ExecContext(ctx, sqlText)
+	_, err = conn.ExecContext(requestCtx, sqlText)
 	if err != nil {
 		rsp["reason"] = err.Error()
 		rsp["elapse"] = time.Since(tick).String()
@@ -515,7 +518,8 @@ func (s *Backupd) handleMounts(ctx *gin.Context) {
 	tick := time.Now()
 	rsp := gin.H{"success": false, "reason": "not specified"}
 
-	conn, err := connectDefault(ctx)
+	requestCtx := ctx.Request.Context()
+	conn, err := connectDefault(requestCtx)
 	if err != nil {
 		rsp["reason"] = err.Error()
 		rsp["elapse"] = time.Since(tick).String()
@@ -524,7 +528,7 @@ func (s *Backupd) handleMounts(ctx *gin.Context) {
 	}
 	defer conn.Close()
 
-	rows, err := conn.QueryContext(ctx, "SELECT * FROM V$STORAGE_MOUNT_DATABASES")
+	rows, err := conn.QueryContext(requestCtx, "SELECT * FROM V$STORAGE_MOUNT_DATABASES")
 	if err != nil {
 		rsp["reason"] = err.Error()
 		rsp["elapse"] = time.Since(tick).String()

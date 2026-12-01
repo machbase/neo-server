@@ -31,6 +31,12 @@ type Watcher struct {
 	WatcherConfig
 	initialized bool
 	ctx         context.Context
+	cancel      context.CancelFunc
+	stop        chan struct{}
+	closeOnce   sync.Once
+	mu          sync.Mutex
+	closed      bool
+	workers     sync.WaitGroup
 	parallelCh  chan bool
 	out         chan any
 	C           <-chan any
@@ -49,9 +55,11 @@ type Watcher struct {
 }
 
 func NewWatcher(ctx context.Context, conf WatcherConfig) (*Watcher, error) {
-	w := &Watcher{WatcherConfig: conf}
+	watchCtx, cancel := context.WithCancel(ctx)
+	w := &Watcher{WatcherConfig: conf, cancel: cancel, stop: make(chan struct{})}
 	w.timeformat = util.NewTimeFormatter(util.Timeformat(w.Timeformat), util.TimeLocation(w.Timezone))
-	if err := w.init(ctx); err != nil {
+	if err := w.init(watchCtx); err != nil {
+		cancel()
 		return nil, err
 	}
 	return w, nil
@@ -62,24 +70,35 @@ func (w *Watcher) String() string {
 }
 
 func (w *Watcher) handleData(obj WatchData) {
-	w.out <- obj
+	select {
+	case w.out <- obj:
+	case <-w.stop:
+	}
 }
 
 func (w *Watcher) handleError(err error) {
-	w.out <- err
+	select {
+	case w.out <- err:
+	case <-w.stop:
+	}
 }
 
 func (w *Watcher) Close() {
-	if w.parallelCh != nil {
-		// drain the channel, waiting for all goroutines to finish
-		for i := 0; i < w.Parallelism; i++ {
-			<-w.parallelCh
+	w.closeOnce.Do(func() {
+		w.mu.Lock()
+		w.closed = true
+		if w.stop != nil {
+			close(w.stop)
 		}
-		close(w.parallelCh)
-	}
-	if w.out != nil {
-		close(w.out)
-	}
+		if w.cancel != nil {
+			w.cancel()
+		}
+		w.mu.Unlock()
+		w.workers.Wait()
+		if w.out != nil {
+			close(w.out)
+		}
+	})
 }
 
 func (w *Watcher) init(ctx context.Context) error {
@@ -164,28 +183,42 @@ func (w *Watcher) init(ctx context.Context) error {
 }
 
 func (w *Watcher) Execute() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || w.ctx == nil || w.ctx.Err() != nil {
+		return
+	}
 	if w.isTagTable {
 		for _, tag := range w.TagNames {
-			go w.executeTag(tag)
+			w.workers.Add(1)
+			go func() {
+				defer w.workers.Done()
+				select {
+				case <-w.stop:
+					return
+				case <-w.ctx.Done():
+					return
+				case <-w.parallelCh:
+					defer func() { w.parallelCh <- true }()
+					w.executeTag(tag)
+				}
+			}()
 		}
 	} else {
-		if len(w.parallelCh) == 0 {
-			// previous execution is not finished
-			return
+		select {
+		case <-w.parallelCh:
+			w.workers.Add(1)
+			go func() {
+				defer w.workers.Done()
+				defer func() { w.parallelCh <- true }()
+				w.executeLog()
+			}()
+		default:
 		}
-		go w.executeLog()
 	}
 }
 
 func (w *Watcher) executeTag(tag string) {
-	if w.parallelCh != nil {
-		if _, isOpen := <-w.parallelCh; !isOpen {
-			return
-		}
-		defer func() {
-			w.parallelCh <- true
-		}()
-	}
 	conn, err := w.ConnProvider()
 	if err != nil {
 		w.handleError(err)
@@ -248,12 +281,6 @@ func (w *Watcher) executeTag(tag string) {
 }
 
 func (w *Watcher) executeLog() {
-	if w.parallelCh != nil {
-		<-w.parallelCh
-		defer func() {
-			w.parallelCh <- true
-		}()
-	}
 	conn, err := w.ConnProvider()
 	if err != nil {
 		w.handleError(err)

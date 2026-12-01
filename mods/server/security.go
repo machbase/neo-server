@@ -453,7 +453,12 @@ func (ec *EllipticCurve) Test(privKey *ecdsa.PrivateKey, pubKey *ecdsa.PublicKey
 func (s *Server) listSshKeys(ctx context.Context) ([]*AuthorizedSshKey, error) {
 	// typ exists for compatibility with ssh key types.
 	user := "sys"
-	if c, ok := ctx.(*gin.Context); ok {
+	if request, ok := ctx.Value(httpRPCRequestKey{}).(httpRPCRequest); ok {
+		if !request.authenticated {
+			return nil, fmt.Errorf("unauthenticated")
+		}
+		user = request.jwtUser
+	} else if c, ok := ctx.(*gin.Context); ok {
 		claim, ok := s.httpd.getJwtClaim(c)
 		if !ok || claim == nil {
 			return nil, fmt.Errorf("unauthenticated")
@@ -684,7 +689,12 @@ func (s *Server) AddAuthorizedSshKey(ctx context.Context, user string, rawKey st
 // return: null on success
 func (s *Server) deleteSshKey(ctx context.Context, fingerprint string) error {
 	user := "sys"
-	if c, ok := ctx.(*gin.Context); ok {
+	if request, ok := ctx.Value(httpRPCRequestKey{}).(httpRPCRequest); ok {
+		if !request.authenticated {
+			return fmt.Errorf("unauthenticated")
+		}
+		user = request.jwtUser
+	} else if c, ok := ctx.(*gin.Context); ok {
 		claim, ok := s.httpd.getJwtClaim(c)
 		if !ok || claim == nil {
 			return fmt.Errorf("unauthenticated")
@@ -767,8 +777,14 @@ type ShutdownResponse struct {
 //
 // return: shutdown status
 func (s *Server) Shutdown(ctx context.Context) (*ShutdownResponse, error) {
-	if ctx, ok := ctx.(*gin.Context); ok {
-		remoteAddr := ctx.RemoteIP()
+	var remoteAddr string
+	isHTTP := false
+	if request, ok := ctx.Value(httpRPCRequestKey{}).(httpRPCRequest); ok {
+		remoteAddr, isHTTP = request.remoteIP, true
+	} else if c, ok := ctx.(*gin.Context); ok {
+		remoteAddr, isHTTP = c.RemoteIP(), true
+	}
+	if isHTTP {
 		isTcpLocal := false
 		switch remoteAddr {
 		case "127.0.0.1":

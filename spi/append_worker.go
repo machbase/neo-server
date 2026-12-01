@@ -2,6 +2,7 @@ package spi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -28,10 +29,27 @@ type AppendWorker struct {
 }
 
 var appenders map[string]*AppendWorker
-var appendersLock sync.Mutex
+var appendersLock = make(appendWorkerMutex, 1)
 var appendersFlusher chan struct{}
 var appendersFlusherWg sync.WaitGroup
 var appendersControl chan *AppendWorkerControl // send normalized worker key to stop the appender
+
+type appendWorkerMutex chan struct{}
+
+func (m appendWorkerMutex) Lock()   { m <- struct{}{} }
+func (m appendWorkerMutex) Unlock() { <-m }
+
+func (m appendWorkerMutex) LockContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case m <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 type AppendWorkerControl struct {
 	Key string
@@ -185,8 +203,13 @@ func appendWorkerKey(db, user, table string) string {
 // "user.table" or "db.user.table" qualifier, but explicit db/user arguments always
 // take precedence over it.
 func GetAppendWorker(ctx context.Context, db, user, table string) (*AppendWorker, error) {
-	appendersLock.Lock()
+	if err := appendersLock.LockContext(ctx); err != nil {
+		return nil, err
+	}
 	defer appendersLock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	normDB, normUser, normTable := resolveAppendWorkerParts(db, user, table)
 	key := strings.ToLower(normDB + "." + normUser + "." + normTable)
@@ -224,9 +247,17 @@ func GetAppendWorker(ctx context.Context, db, user, table string) (*AppendWorker
 	// of switching it at runtime inside Appender.Connect, which would require holding
 	// the connection's session lock reentrantly.
 	dsn := DefaultDSN(map[string]string{"user": dsnUser, "db": normDB})
+	stopCancel := context.AfterFunc(ctx, ctxCancel)
 	if err := appender.Connect(workerCtx, dsn, normUser+"."+normTable); err != nil {
+		stopCancel()
 		ctxCancel()
 		return nil, err
+	}
+	stopped := stopCancel()
+	if err := ctx.Err(); !stopped || err != nil {
+		ctxCancel()
+		_, _, closeErr := appender.Close()
+		return nil, errors.Join(err, closeErr)
 	}
 
 	ret := &AppendWorker{
@@ -296,8 +327,19 @@ func (aw *AppendWorker) Stop() {
 var _ Appender = (*AppendWorker)(nil)
 
 func (aw *AppendWorker) Append(vals ...any) error {
-	aw.appendC <- vals
-	return nil
+	return aw.AppendContext(context.Background(), vals...)
+}
+
+func (aw *AppendWorker) AppendContext(ctx context.Context, vals ...any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case aw.appendC <- vals:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (aw *AppendWorker) AppendLogTime(ts time.Time, vals ...any) error {
@@ -381,18 +423,22 @@ type AppenderInputColumn struct {
 }
 
 func (ap *AppenderWithWorker) Append(vals ...any) error {
+	return ap.AppendContext(context.Background(), vals...)
+}
+
+func (ap *AppenderWithWorker) AppendContext(ctx context.Context, vals ...any) error {
 	columns := ap.Columns()
 	if len(ap.inputColumns) == 0 {
 		if len(columns) != len(vals) {
 			return fmt.Errorf("value count %d, table '%s' requires %d columns to append", len(vals), ap.tableDesc.Name, len(columns))
 		}
-		return ap.AppendWorker.Append(vals...)
+		return ap.AppendWorker.AppendContext(ctx, vals...)
 	}
 	newVals := make([]any, len(columns))
 	for i, inputCol := range ap.inputColumns {
 		newVals[inputCol.Idx] = vals[i]
 	}
-	return ap.AppendWorker.Append(newVals...)
+	return ap.AppendWorker.AppendContext(ctx, newVals...)
 }
 
 func (aw *AppenderWithWorker) AppendLogTime(ts time.Time, vals ...any) error {

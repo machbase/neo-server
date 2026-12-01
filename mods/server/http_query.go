@@ -156,9 +156,11 @@ func (svr *httpd) handleWatchQuery(ctx *gin.Context) {
 		tz, _ = util.ParseTimeLocation(timezone, time.UTC)
 	}
 
-	watch, err := spi.NewWatcher(ctx,
+	watchCtx, cancel := context.WithCancel(ctx.Request.Context())
+	defer cancel()
+	watch, err := spi.NewWatcher(watchCtx,
 		spi.WatcherConfig{
-			ConnProvider: func() (*sql.Conn, error) { return spi.Connect(ctx, user) },
+			ConnProvider: func() (*sql.Conn, error) { return svr.connectDatabase(watchCtx, user) },
 			TableName:    ctx.Param("table"),
 			TagNames:     ctx.QueryArray("tag"),
 			Timeformat:   timeformat,
@@ -173,7 +175,10 @@ func (svr *httpd) handleWatchQuery(ctx *gin.Context) {
 		ctx.JSON(http.StatusInternalServerError, rsp)
 		return
 	}
-	defer watch.Close()
+	defer func() {
+		cancel()
+		watch.Close()
+	}()
 
 	ctx.Writer.Header().Set("Content-Type", "text/event-stream")
 	ctx.Writer.Header().Set("Cache-Control", "no-cache")
@@ -212,7 +217,7 @@ func (svr *httpd) handleWatchQuery(ctx *gin.Context) {
 				ctx.Writer.Flush()
 				lastWriteTime = time.Now()
 			}
-		case <-ctx.Writer.CloseNotify():
+		case <-watchCtx.Done():
 			svr.log.Infof("%s end", watch.String())
 			return
 		}
@@ -250,7 +255,8 @@ func (svr *httpd) handleFileQuery(ctx *gin.Context) {
 	}
 	ts, _ := uidTs.Time()
 
-	conn, err := spi.Connect(ctx, "sys")
+	requestCtx := ctx.Request.Context()
+	conn, err := svr.connectDatabase(requestCtx, "sys")
 	if err != nil {
 		rsp.Reason = err.Error()
 		rsp.Elapse = time.Since(tick).String()
@@ -261,7 +267,7 @@ func (svr *httpd) handleFileQuery(ctx *gin.Context) {
 
 	var sqlText string
 	var sqlParams []any
-	if tableType, err := spi.QueryTableType(ctx, conn, tableName); err != nil {
+	if tableType, err := spi.QueryTableType(requestCtx, conn, tableName); err != nil {
 		rsp.Reason = err.Error()
 		rsp.Elapse = time.Since(tick).String()
 		ctx.JSON(http.StatusInternalServerError, rsp)
@@ -274,7 +280,7 @@ func (svr *httpd) handleFileQuery(ctx *gin.Context) {
 		sqlParams = append(sqlParams, fileID)
 	} else if tableType == client.TableTypeTag {
 		var desc *spi.TableDescription
-		if rs := spi.ShowTable(ctx, conn, "MACHBASEDB", "SYS", tableName, false); rs.Err() != nil {
+		if rs := spi.ShowTable(requestCtx, conn, "MACHBASEDB", "SYS", tableName, false); rs.Err() != nil {
 			err = rs.Err()
 			rsp.Reason = fmt.Sprintf("fail to get table info '%s', %s", tableName, err.Error())
 			rsp.Elapse = time.Since(tick).String()
@@ -312,7 +318,7 @@ func (svr *httpd) handleFileQuery(ctx *gin.Context) {
 		return
 	}
 
-	row := conn.QueryRowContext(ctx, sqlText, sqlParams...)
+	row := conn.QueryRowContext(requestCtx, sqlText, sqlParams...)
 	if row.Err() != nil {
 		rsp.Reason = row.Err().Error()
 		rsp.Elapse = time.Since(tick).String()
@@ -388,7 +394,7 @@ func (svr *httpd) handleTables(ctx *gin.Context) {
 	defer conn.Close()
 
 	rownum := 0
-	spi.ListTablesWalk(ctx, conn, showAll, func(ti *spi.TableInfo, err error) bool {
+	spi.ListTablesWalk(ctx.Request.Context(), conn, showAll, func(ti *spi.TableInfo, err error) bool {
 		if err != nil {
 			rsp.Success, rsp.Reason = false, err.Error()
 			return false
@@ -459,14 +465,9 @@ func (svr *httpd) handleTags(ctx *gin.Context) {
 	}
 	defer conn.Close()
 
-	var isCancelled bool
-	go func() {
-		<-ctx.Request.Context().Done()
-		isCancelled = true
-	}()
-
+	requestCtx := ctx.Request.Context()
 	var desc *spi.TableDescription
-	if rs := spi.ShowTable(ctx, conn, "MACHBASEDB", "SYS", table, false); rs.Err() != nil {
+	if rs := spi.ShowTable(requestCtx, conn, "MACHBASEDB", "SYS", table, false); rs.Err() != nil {
 		rsp.Success, rsp.Reason = false, rs.Err().Error()
 		rsp.Elapse = time.Since(tick).String()
 		ctx.JSON(http.StatusInternalServerError, rsp)
@@ -480,7 +481,7 @@ func (svr *httpd) handleTags(ctx *gin.Context) {
 		ctx.JSON(http.StatusBadRequest, rsp)
 		return
 	}
-	spi.ListTagsWalk(ctx, conn, table, desc.TagNameColumn, func(tag *spi.TagInfo, err error) bool {
+	spi.ListTagsWalk(requestCtx, conn, table, desc.TagNameColumn, func(tag *spi.TagInfo, err error) bool {
 		if err != nil {
 			rsp.Success, rsp.Reason = false, err.Error()
 			return false
@@ -493,7 +494,7 @@ func (svr *httpd) handleTags(ctx *gin.Context) {
 			rownum,
 			tag.Name,
 		})
-		return !isCancelled
+		return requestCtx.Err() == nil
 	})
 
 	rsp.Elapse = time.Since(tick).String()
@@ -536,7 +537,7 @@ func (svr *httpd) handleTagStat(ctx *gin.Context) {
 	defer conn.Close()
 
 	var desc *spi.TableDescription
-	if rs := spi.ShowTable(ctx, conn, "MACHBASEDB", "SYS", table, false); rs.Err() != nil {
+	if rs := spi.ShowTable(ctx.Request.Context(), conn, "MACHBASEDB", "SYS", table, false); rs.Err() != nil {
 		rsp.Success, rsp.Reason = false, rs.Err().Error()
 		rsp.Elapse = time.Since(tick).String()
 		ctx.JSON(http.StatusInternalServerError, rsp)
@@ -551,7 +552,7 @@ func (svr *httpd) handleTagStat(ctx *gin.Context) {
 		return
 	}
 
-	nfo, err := spi.QueryTagStat(ctx, conn, table, tag)
+	nfo, err := spi.QueryTagStat(ctx.Request.Context(), conn, table, tag)
 	if err != nil {
 		rsp.Success, rsp.Reason = false, err.Error()
 		rsp.Elapse = time.Since(tick).String()

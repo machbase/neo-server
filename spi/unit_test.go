@@ -85,6 +85,54 @@ func TestMetricsAndWatcherHelpers(t *testing.T) {
 	})
 }
 
+func TestWatcherCloseCancelsWorkersAndFullOutput(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{}, 1)
+	w := &Watcher{
+		WatcherConfig: WatcherConfig{
+			TagNames:    []string{"a", "b", "c"},
+			Parallelism: 1,
+			ConnProvider: func() (*sql.Conn, error) {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				return nil, errors.New("connection failed")
+			},
+		},
+		ctx:        ctx,
+		cancel:     cancel,
+		stop:       make(chan struct{}),
+		parallelCh: make(chan bool, 1),
+		out:        make(chan any, 1),
+		isTagTable: true,
+	}
+	w.parallelCh <- true
+	w.out <- "full"
+	w.Execute()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("watch worker did not start")
+	}
+	done := make(chan struct{})
+	go func() {
+		w.Close()
+		w.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watch close blocked on workers")
+	}
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.Equal(t, "full", <-w.out)
+	_, ok := <-w.out
+	require.False(t, ok)
+	w.Execute()
+}
+
 func TestWriteLineProtocol(t *testing.T) {
 	ctx := t.Context()
 	ts := time.Unix(1700000000, 0).UTC()
