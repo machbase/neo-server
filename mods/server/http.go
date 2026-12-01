@@ -519,7 +519,7 @@ func (svr *httpd) handleJwtToken(ctx *gin.Context) {
 		tok := h[7:]
 		claim, err = svr.verifyAccessToken(tok)
 		if err != nil {
-			if IsErrTokenExpired(err) && strings.HasSuffix(ctx.Request.URL.Path, "/api/relogin") {
+			if claim != nil && IsErrTokenExpired(err) && strings.HasSuffix(ctx.Request.URL.Path, "/api/relogin") {
 				// jwt has been expired, but the request is for 'relogin'
 				found = true
 				break
@@ -684,7 +684,7 @@ func (svr *httpd) corsHandler() gin.HandlerFunc {
 	return corsHandler
 }
 
-func (svr *httpd) issueAccessTokenUsername(username spi.UserName) (string, string, string, error) {
+func (svr *httpd) issueAccessTokenUsername(username spi.UserName) (string, string, Claim, error) {
 	realUser := username.Login
 	if username.Proxy != "" {
 		realUser = username.Proxy
@@ -692,34 +692,60 @@ func (svr *httpd) issueAccessTokenUsername(username spi.UserName) (string, strin
 	return svr.issueAccessToken(realUser)
 }
 
-func (svr *httpd) issueAccessToken(loginName string) (accessToken string, refreshToken string, refreshTokenId string, err error) {
+func (svr *httpd) issueAccessToken(loginName string) (accessToken string, refreshToken string, refreshClaim Claim, err error) {
+	return svr.issueSessionTokens(loginName, "")
+}
+
+func (svr *httpd) issueSessionTokens(loginName, session string) (accessToken string, refreshToken string, refreshClaim Claim, err error) {
 	claim := NewClaim(loginName)
+	if session == "" {
+		session = jwtSessionPrefix + claim.ID
+	}
+	claim.Audience = append(claim.Audience, session)
 	accessToken, err = SignTokenWithClaim(claim)
 	if err != nil {
 		err = fmt.Errorf("signing at error, %s", err.Error())
 		return
 	}
 
-	refreshClaim := NewClaimForRefresh(claim)
+	refreshClaim = NewClaimForRefresh(claim)
 	refreshToken, err = SignTokenWithClaim(refreshClaim)
 	if err != nil {
 		err = fmt.Errorf("signing rt error, %s", err.Error())
 		return
 	}
-	refreshTokenId = refreshClaim.ID
 	return
 }
 
 func (svr *httpd) verifyAccessToken(token string) (Claim, error) {
 	claim := NewClaimEmpty()
 	ok, err := VerifyTokenWithClaim(token, claim)
-	if err != nil {
+	if err != nil && !isOnlyTokenExpired(err) {
 		return nil, err
+	}
+	if !claim.VerifyAudience(jwtAccessAudience, true) {
+		return nil, errors.New("invalid access token")
+	}
+	if err != nil {
+		return claim, err
 	}
 	if !ok {
 		return nil, nil
 	}
 	return claim, nil
+}
+
+func isOnlyTokenExpired(err error) bool {
+	var validationErr *jwt.ValidationError
+	return errors.As(err, &validationErr) && validationErr.Errors == jwt.ValidationErrorExpired
+}
+
+func refreshTokenSession(claim Claim) (string, bool) {
+	if claim == nil || len(claim.Audience) != 2 || claim.Audience[0] != jwtRefreshAudience ||
+		!strings.HasPrefix(claim.Audience[1], jwtSessionPrefix) || len(claim.Audience[1]) == len(jwtSessionPrefix) {
+		return "", false
+	}
+	return claim.Audience[1], true
 }
 
 func IsErrTokenExpired(err error) bool {
@@ -857,7 +883,7 @@ func (svr *httpd) handleLogin(ctx *gin.Context) {
 		return
 	}
 
-	accessToken, refreshToken, refreshTokenId, err := svr.issueAccessTokenUsername(username)
+	accessToken, refreshToken, refreshClaim, err := svr.issueAccessTokenUsername(username)
 	if err != nil {
 		rsp.Reason = err.Error()
 		rsp.Elapse = time.Since(tick).String()
@@ -865,8 +891,8 @@ func (svr *httpd) handleLogin(ctx *gin.Context) {
 		return
 	}
 
-	// store refresh token
-	svr.jwtCache.SetRefreshToken(refreshTokenId, refreshToken)
+	// Key by login session so logout also revokes a concurrently rotated token.
+	svr.jwtCache.SetRefreshTokenUntil(refreshClaim.Audience[1], refreshToken, refreshClaim.ExpiresAt.Time)
 
 	rsp.Success = true
 	rsp.Reason = "success"
@@ -910,37 +936,15 @@ func (svr *httpd) handleReLogin(ctx *gin.Context) {
 		ctx.JSON(http.StatusUnauthorized, rsp)
 		return
 	}
-	if !verified {
+	session, validPurpose := refreshTokenSession(refreshClaim)
+	if !verified || !validPurpose {
 		rsp.Reason = "not verified refresh token"
 		rsp.Elapse = time.Since(tick).String()
 		ctx.JSON(http.StatusUnauthorized, rsp)
 		return
 	}
 
-	// Comparing with stored refresh token.
-	// load refresh token from cached table by claim.ID
-	storedToken, ok := svr.jwtCache.GetRefreshToken(refreshClaim.ID)
-	if !ok {
-		rsp.Reason = "refresh token not found"
-		rsp.Elapse = time.Since(tick).String()
-		ctx.JSON(http.StatusUnauthorized, rsp)
-		return
-	}
-	if req.RefreshToken != storedToken {
-		rsp.Reason = "invalid refresh token"
-		rsp.Elapse = time.Since(tick).String()
-		ctx.JSON(http.StatusUnauthorized, rsp)
-		return
-	}
-
-	// Re-issue access token when stored refresh token is matched with requested refresh token
-
-	/// Note:
-	///   In the process of renewing a new accessToken with refreshToken,
-	///   refreshToken itself has two options to renew or not to renew.
-	///     1) If you renew it like here, the user does not have to log in with ID/PW again even if they continue to use the system.
-	///     2) If you do not renew it, you have to log in with ID/PW every time the refreshToken expires.
-	accessToken, refreshToken, refreshTokenId, err := svr.issueAccessToken(refreshClaim.Subject)
+	accessToken, refreshToken, newRefreshClaim, err := svr.issueSessionTokens(refreshClaim.Subject, session)
 	if err != nil {
 		rsp.Reason = err.Error()
 		rsp.Elapse = time.Since(tick).String()
@@ -948,8 +952,12 @@ func (svr *httpd) handleReLogin(ctx *gin.Context) {
 		return
 	}
 
-	// store re-issued refresh token
-	svr.jwtCache.SetRefreshToken(refreshTokenId, refreshToken)
+	if !svr.jwtCache.ReplaceRefreshToken(session, req.RefreshToken, session, refreshToken, newRefreshClaim.ExpiresAt.Time) {
+		rsp.Reason = "invalid or expired refresh token"
+		rsp.Elapse = time.Since(tick).String()
+		ctx.JSON(http.StatusUnauthorized, rsp)
+		return
+	}
 
 	rsp.Success, rsp.Reason = true, "success"
 	rsp.AccessToken = accessToken
@@ -987,10 +995,15 @@ func (svr *httpd) handleLogout(ctx *gin.Context) {
 	}
 
 	refreshClaim := NewClaimEmpty()
-	_, err = VerifyTokenWithClaim(req.RefreshToken, refreshClaim)
-	if err == nil && len(refreshClaim.ID) > 0 {
-		// delete stored refresh token by claim.ID
-		svr.jwtCache.RemoveRefreshToken(refreshClaim.ID)
+	verified, err := VerifyTokenWithClaim(req.RefreshToken, refreshClaim)
+	session, validPurpose := refreshTokenSession(refreshClaim)
+	if validPurpose && err != nil && isOnlyTokenExpired(err) {
+		accessClaim, ok := svr.getJwtClaim(ctx)
+		verified = ok && accessClaim != nil && accessClaim.Valid() == nil &&
+			accessClaim.Subject == refreshClaim.Subject && accessClaim.VerifyAudience(session, true)
+	}
+	if validPurpose && verified {
+		svr.jwtCache.RemoveRefreshToken(session)
 	}
 
 	rsp.Success, rsp.Reason = true, "success"

@@ -36,6 +36,21 @@ runtime visibility, and compatibility notes.
 
 ### POST /web/api/relogin
 
+The request uses the access token in the `Authorization` header and the refresh
+token in the body. An expired access token is accepted for this endpoint if its
+signature and purpose are valid. Access and refresh tokens are not interchangeable.
+
+Each successful refresh replaces the refresh token. The previous token cannot
+be reused, including by concurrent requests; clients must coordinate refreshes
+and save both returned tokens. Refresh tokens expire and are kept in memory,
+so restarting the server requires a new login. Tokens issued before token-purpose
+validation was introduced also require a new login.
+
+The web UI coordinates tabs with Web Locks when available. Without Web Locks,
+it waits up to three seconds after a rejected refresh for another tab to save a
+rotation from the same login. If the winning request takes longer, the rejected
+tab can still require a new login.
+
 - `ReLoginReq`
 
 ```json
@@ -60,6 +75,11 @@ runtime visibility, and compatibility notes.
 ```
 
 ### POST /web/api/logout
+
+Logout invalidates the current refresh token for the supplied token's login
+session, even if the supplied token has already been rotated. An expired
+refresh token can be used for this purpose only with a valid access token for
+the same login session. An existing access token remains valid until it expires.
 
 - `LogoutReq`:
 
