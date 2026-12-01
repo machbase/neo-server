@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -42,6 +44,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"golang.org/x/crypto/ssh"
 )
 
 // BenchmarkHandleQuery benchmarks the /db/query handler directly, excluding HTTP client and transport overhead.
@@ -2829,6 +2832,498 @@ func newTestWebsocketPair(t *testing.T) (*websocket.Conn, *websocket.Conn) {
 	})
 
 	return clientConn, serverConn
+}
+
+type webTermResultReader struct {
+	data []byte
+	err  error
+}
+
+func (r *webTermResultReader) Read(p []byte) (int, error) {
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) > 0 {
+		return n, nil
+	}
+	return n, r.err
+}
+
+type webTermBlockedInput struct {
+	started chan struct{}
+	closed  chan struct{}
+}
+
+type webTermFailingInput struct {
+	err error
+}
+
+type webTermObservedInput struct {
+	io.Writer
+	started chan struct{}
+	done    chan struct{}
+}
+
+func (w *webTermObservedInput) Write(p []byte) (int, error) {
+	close(w.started)
+	defer close(w.done)
+	return w.Writer.Write(p)
+}
+
+func (w webTermFailingInput) Write(p []byte) (int, error) {
+	return 0, w.err
+}
+
+func (w *webTermBlockedInput) Write(p []byte) (int, error) {
+	close(w.started)
+	<-w.closed
+	return 0, io.ErrClosedPipe
+}
+
+func waitWebTerm(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("terminal did not stop")
+	}
+}
+
+func TestServeWebTermOutput(t *testing.T) {
+	for _, first := range []string{"stdout", "stderr"} {
+		t.Run(first, func(t *testing.T) {
+			client, server := newTestWebsocketPair(t)
+			remaining, sendRemaining := io.Pipe()
+			t.Cleanup(func() { remaining.Close(); sendRemaining.Close() })
+			initial := &webTermResultReader{data: []byte("first"), err: io.EOF}
+			var stdout, stderr io.Reader = initial, remaining
+			if first == "stderr" {
+				stdout, stderr = stderr, stdout
+			}
+			var closes atomic.Int32
+			done := make(chan struct{})
+			svr := &httpd{log: logging.GetLog("test-web-term")}
+			go func() {
+				defer close(done)
+				svr.serveWebTerm(server, stdout, stderr, io.Discard, func() {
+					closes.Add(1)
+					remaining.Close()
+				}, "test", 0)
+			}()
+			require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+			kind, data, err := client.ReadMessage()
+			require.NoError(t, err)
+			require.Equal(t, websocket.BinaryMessage, kind)
+			require.Equal(t, "first", string(data))
+			_, err = sendRemaining.Write([]byte("second"))
+			require.NoError(t, err)
+			require.NoError(t, sendRemaining.Close())
+			kind, data, err = client.ReadMessage()
+			require.NoError(t, err)
+			require.Equal(t, websocket.BinaryMessage, kind)
+			require.Equal(t, "second", string(data))
+			kind, data, err = client.ReadMessage()
+			require.NoError(t, err)
+			require.Equal(t, websocket.TextMessage, kind)
+			require.Equal(t, "\r\nclosed.\r\n", string(data))
+			_, _, err = client.ReadMessage()
+			require.True(t, websocket.IsCloseError(err, websocket.CloseNoStatusReceived), "%v", err)
+			waitWebTerm(t, done)
+			require.EqualValues(t, 1, closes.Load())
+		})
+	}
+}
+
+func TestServeWebTermConcurrentOutput(t *testing.T) {
+	client, server := newTestWebsocketPair(t)
+	stdout, stdoutWriter := io.Pipe()
+	stderr, stderrWriter := io.Pipe()
+	t.Cleanup(func() {
+		stdout.Close()
+		stdoutWriter.Close()
+		stderr.Close()
+		stderrWriter.Close()
+	})
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, stdout, stderr, io.Discard, func() {
+			stdout.Close()
+			stderr.Close()
+		}, "test", 0)
+	}()
+	const count = 200
+	writeErrors := make(chan error, 2)
+	for prefix, pipe := range map[string]*io.PipeWriter{"o": stdoutWriter, "e": stderrWriter} {
+		go func() {
+			for i := 0; i < count; i++ {
+				if _, err := fmt.Fprintf(pipe, "%s%03d;", prefix, i); err != nil {
+					writeErrors <- err
+					return
+				}
+			}
+			writeErrors <- pipe.Close()
+		}()
+	}
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+	next := map[byte]int{'o': 0, 'e': 0}
+	for i := 0; i < count*2; i++ {
+		kind, data, err := client.ReadMessage()
+		require.NoError(t, err)
+		require.Equal(t, websocket.BinaryMessage, kind)
+		require.Len(t, data, 5)
+		prefix := data[0]
+		n, ok := next[prefix]
+		require.True(t, ok, "unexpected output %q", data)
+		require.Equal(t, fmt.Sprintf("%c%03d;", prefix, n), string(data))
+		next[prefix]++
+	}
+	require.Equal(t, count, next['o'])
+	require.Equal(t, count, next['e'])
+	for i := 0; i < 2; i++ {
+		require.NoError(t, <-writeErrors)
+	}
+	kind, data, err := client.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, websocket.TextMessage, kind)
+	require.Equal(t, "\r\nclosed.\r\n", string(data))
+	waitWebTerm(t, done)
+}
+
+func TestServeWebTermReadErrorPreservesData(t *testing.T) {
+	client, server := newTestWebsocketPair(t)
+	other, otherWriter := io.Pipe()
+	t.Cleanup(func() { other.Close(); otherWriter.Close() })
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, &webTermResultReader{data: []byte("last"), err: errors.New("output failed")},
+			other, io.Discard, func() { other.Close() }, "test", 0)
+	}()
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+	kind, data, err := client.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, websocket.BinaryMessage, kind)
+	require.Equal(t, "last", string(data))
+	kind, data, err = client.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, websocket.TextMessage, kind)
+	require.Equal(t, "\r\nError: output failed\r\n", string(data))
+	waitWebTerm(t, done)
+}
+
+func TestServeWebTermInput(t *testing.T) {
+	client, server := newTestWebsocketPair(t)
+	stdout, stdoutWriter := io.Pipe()
+	stderr, stderrWriter := io.Pipe()
+	input, inputWriter := io.Pipe()
+	t.Cleanup(func() {
+		stdout.Close()
+		stdoutWriter.Close()
+		stderr.Close()
+		stderrWriter.Close()
+		input.Close()
+		inputWriter.Close()
+	})
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, stdout, stderr, inputWriter, func() {
+			stdout.Close()
+			stderr.Close()
+			inputWriter.Close()
+		}, "test", 0)
+	}()
+	require.NoError(t, client.WriteMessage(websocket.BinaryMessage, []byte("abc")))
+	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte("def")))
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	result := make(chan readResult, 1)
+	go func() {
+		data := make([]byte, 6)
+		_, err := io.ReadFull(input, data)
+		result <- readResult{data, err}
+	}()
+	select {
+	case got := <-result:
+		require.NoError(t, got.err)
+		require.Equal(t, "abcdef", string(got.data))
+	case <-time.After(5 * time.Second):
+		t.Fatal("terminal input was not delivered")
+	}
+	require.NoError(t, client.Close())
+	waitWebTerm(t, done)
+}
+
+func TestServeWebTermInputFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "error", err: errors.New("input failed"), want: "input failed"},
+		{name: "short write", want: "short write"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := newTestWebsocketPair(t)
+			stdout, stdoutWriter := io.Pipe()
+			stderr, stderrWriter := io.Pipe()
+			t.Cleanup(func() {
+				stdout.Close()
+				stdoutWriter.Close()
+				stderr.Close()
+				stderrWriter.Close()
+			})
+			done := make(chan struct{})
+			svr := &httpd{log: logging.GetLog("test-web-term")}
+			go func() {
+				defer close(done)
+				svr.serveWebTerm(server, stdout, stderr, webTermFailingInput{err: tc.err}, func() {
+					stdout.Close()
+					stderr.Close()
+				}, "test", 0)
+			}()
+			require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+			require.NoError(t, client.WriteMessage(websocket.BinaryMessage, []byte("input")))
+			kind, data, err := client.ReadMessage()
+			require.NoError(t, err)
+			require.Equal(t, websocket.TextMessage, kind)
+			require.Equal(t, "\r\nError: "+tc.want+"\r\n", string(data))
+			waitWebTerm(t, done)
+		})
+	}
+}
+
+func TestServeWebTermInputFailureWithConcurrentOutput(t *testing.T) {
+	client, server := newTestWebsocketPair(t)
+	stdout, stdoutWriter := io.Pipe()
+	stderr, stderrWriter := io.Pipe()
+	t.Cleanup(func() {
+		stdout.Close()
+		stdoutWriter.Close()
+		stderr.Close()
+		stderrWriter.Close()
+	})
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, stdout, stderr, webTermFailingInput{err: errors.New("input failed")}, func() {
+			stdout.Close()
+			stderr.Close()
+		}, "test", 0)
+	}()
+	producersDone := make(chan struct{}, 2)
+	for prefix, pipe := range map[string]*io.PipeWriter{"o": stdoutWriter, "e": stderrWriter} {
+		go func() {
+			defer func() { producersDone <- struct{}{} }()
+			for {
+				if _, err := pipe.Write([]byte(prefix)); err != nil {
+					return
+				}
+			}
+		}()
+	}
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+	seen := map[string]bool{}
+	for !seen["o"] || !seen["e"] {
+		kind, data, err := client.ReadMessage()
+		require.NoError(t, err)
+		require.Equal(t, websocket.BinaryMessage, kind)
+		seen[string(data)] = true
+	}
+	require.NoError(t, client.WriteMessage(websocket.BinaryMessage, []byte("input")))
+	for {
+		kind, data, err := client.ReadMessage()
+		require.NoError(t, err)
+		if kind == websocket.TextMessage {
+			require.Equal(t, "\r\nError: input failed\r\n", string(data))
+			break
+		}
+		require.Equal(t, websocket.BinaryMessage, kind)
+	}
+	_, _, err := client.ReadMessage()
+	require.True(t, websocket.IsCloseError(err, websocket.CloseNoStatusReceived), "%v", err)
+	waitWebTerm(t, done)
+	waitWebTerm(t, producersDone)
+	waitWebTerm(t, producersDone)
+}
+
+func TestServeWebTermWriteFailureStopsBlockedInput(t *testing.T) {
+	client, server := newTestWebsocketPair(t)
+	stdout, stdoutWriter := io.Pipe()
+	stderr, stderrWriter := io.Pipe()
+	input := &webTermBlockedInput{started: make(chan struct{}), closed: make(chan struct{})}
+	t.Cleanup(func() {
+		stdout.Close()
+		stdoutWriter.Close()
+		stderr.Close()
+		stderrWriter.Close()
+	})
+	var closes atomic.Int32
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, stdout, stderr, input, func() {
+			closes.Add(1)
+			close(input.closed)
+			stdout.Close()
+			stderr.Close()
+		}, "test", 0)
+	}()
+	require.NoError(t, client.WriteMessage(websocket.BinaryMessage, []byte("input")))
+	waitWebTerm(t, input.started)
+	conn, ok := server.UnderlyingConn().(*net.TCPConn)
+	require.True(t, ok)
+	require.NoError(t, conn.CloseWrite())
+	_, err := stdoutWriter.Write([]byte("output"))
+	require.NoError(t, err)
+	waitWebTerm(t, done)
+	require.EqualValues(t, 1, closes.Load())
+}
+
+func TestServeWebTermClientDisconnect(t *testing.T) {
+	client, server := newTestWebsocketPair(t)
+	stdout, stdoutWriter := io.Pipe()
+	stderr, stderrWriter := io.Pipe()
+	t.Cleanup(func() {
+		stdout.Close()
+		stdoutWriter.Close()
+		stderr.Close()
+		stderrWriter.Close()
+	})
+	var closes atomic.Int32
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, stdout, stderr, io.Discard, func() {
+			closes.Add(1)
+			stdout.Close()
+			stderr.Close()
+		}, "test", 0)
+	}()
+	require.NoError(t, client.Close())
+	waitWebTerm(t, done)
+	require.EqualValues(t, 1, closes.Load())
+}
+
+func TestServeWebTermClientDisconnectWithBlockedInput(t *testing.T) {
+	client, server := newTestWebsocketPair(t)
+	stdout, stdoutWriter := io.Pipe()
+	stderr, stderrWriter := io.Pipe()
+	input := &webTermBlockedInput{started: make(chan struct{}), closed: make(chan struct{})}
+	t.Cleanup(func() {
+		stdout.Close()
+		stdoutWriter.Close()
+		stderr.Close()
+		stderrWriter.Close()
+	})
+	var closes atomic.Int32
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, stdout, stderr, input, func() {
+			closes.Add(1)
+			close(input.closed)
+			stdout.Close()
+			stderr.Close()
+		}, "test", 0)
+	}()
+	require.NoError(t, client.WriteMessage(websocket.BinaryMessage, []byte("input")))
+	waitWebTerm(t, input.started)
+	require.NoError(t, client.Close())
+	waitWebTerm(t, done)
+	require.EqualValues(t, 1, closes.Load())
+}
+
+func TestServeWebTermDisconnectInterruptsSSHInput(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	signer, err := ssh.NewSignerFromKey(key)
+	require.NoError(t, err)
+	config := &ssh.ServerConfig{NoClientAuth: true}
+	config.AddHostKey(signer)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { listener.Close() })
+	serverDone := make(chan struct{})
+	serverErrors := make(chan error, 1)
+	go func() {
+		defer close(serverDone)
+		raw, err := listener.Accept()
+		if err != nil {
+			serverErrors <- err
+			return
+		}
+		conn, channels, requests, err := ssh.NewServerConn(raw, config)
+		if err != nil {
+			raw.Close()
+			serverErrors <- err
+			return
+		}
+		defer conn.Close()
+		go ssh.DiscardRequests(requests)
+		channel, ok := <-channels
+		if !ok {
+			serverErrors <- errors.New("SSH session channel not received")
+			return
+		}
+		_, sessionRequests, err := channel.Accept()
+		if err != nil {
+			serverErrors <- err
+			return
+		}
+		go ssh.DiscardRequests(sessionRequests)
+		conn.Wait()
+	}()
+	sshClient, err := ssh.Dial("tcp", listener.Addr().String(), &ssh.ClientConfig{
+		User:            "test",
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { sshClient.Close() })
+	session, err := sshClient.NewSession()
+	require.NoError(t, err)
+	stdout, err := session.StdoutPipe()
+	require.NoError(t, err)
+	stderr, err := session.StderrPipe()
+	require.NoError(t, err)
+	stdin, err := session.StdinPipe()
+	require.NoError(t, err)
+	input := &webTermObservedInput{Writer: stdin, started: make(chan struct{}), done: make(chan struct{})}
+	term := &WebTerm{conn: sshClient, session: session, Stdin: stdin}
+	client, server := newTestWebsocketPair(t)
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, stdout, stderr, input, func() { sshClient.Close() }, "test", 0)
+		term.Close()
+	}()
+	require.NoError(t, client.WriteMessage(websocket.BinaryMessage, bytes.Repeat([]byte("x"), 4<<20)))
+	waitWebTerm(t, input.started)
+	select {
+	case <-input.done:
+		t.Fatal("SSH input did not block")
+	case <-time.After(100 * time.Millisecond):
+	}
+	require.NoError(t, client.Close())
+	waitWebTerm(t, done)
+	waitWebTerm(t, input.done)
+	waitWebTerm(t, serverDone)
+	select {
+	case err := <-serverErrors:
+		require.NoError(t, err)
+	default:
+	}
 }
 
 func newTestWebConsole(conn *websocket.Conn) *WebConsole {
