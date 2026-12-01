@@ -74,6 +74,7 @@ type httpd struct {
 	serviceController *service.Controller
 	tqlLoader         tql.Loader
 	serverFs          *WorkspaceFileSystem
+	connectUser       func(context.Context, string) (*sql.Conn, error)
 
 	eulaPassed             bool
 	eulaFilePath           string
@@ -376,6 +377,7 @@ func (svr *httpd) SetDebugMode(debug bool, filterLatency time.Duration) {
 
 func (svr *httpd) Router() *gin.Engine {
 	r := gin.New()
+	r.ContextWithFallback = true
 	r.Use(RecoveryWithLogging(svr.log))
 	r.Use(HttpLogger("http-log", svr.DebugMode))
 	r.Use(svr.corsHandler())
@@ -488,9 +490,16 @@ func (svr *httpd) Router() *gin.Engine {
 func (svr *httpd) getUserSqlConn(ctx *gin.Context) (*sql.Conn, error) {
 	claim, _ := svr.getJwtClaim(ctx)
 	if claim != nil {
-		return spi.Connect(ctx, claim.Subject)
+		return svr.connectDatabase(ctx.Request.Context(), claim.Subject)
 	}
 	return nil, errors.New("unauthorized db request")
+}
+
+func (svr *httpd) connectDatabase(ctx context.Context, user string) (*sql.Conn, error) {
+	if svr.connectUser != nil {
+		return svr.connectUser(ctx, user)
+	}
+	return spi.Connect(ctx, user)
 }
 
 func (svr *httpd) handleJwtToken(ctx *gin.Context) {
@@ -2587,6 +2596,14 @@ var dbRpcAllowedMethods = map[string]bool{
 	"token.delete":        true,
 }
 
+type httpRPCRequestKey struct{}
+
+type httpRPCRequest struct {
+	remoteIP      string
+	jwtUser       string
+	authenticated bool
+}
+
 // handleDbRpc is the API-token authenticated counterpart of handleHttpRpc,
 // restricted to dbRpcAllowedMethods so it cannot be used to reach the
 // administrative RPC surface (proxy/sshkey management, server info, etc.).
@@ -2621,7 +2638,12 @@ func (svr *httpd) handleRpcCore(ctx *gin.Context, allowedMethods map[string]bool
 	// resolveExecUser covers both API-token (dbGroup) and JWT (webGroup) callers,
 	// so shell.*/bridge.*/timer.*/subscriber.*/token.* ownership checks
 	// (modelUserScopeFromContext) scope to the caller regardless of auth method.
-	rpcCtx := context.Context(ctx)
+	requestInfo := httpRPCRequest{remoteIP: ctx.RemoteIP()}
+	if claim, ok := svr.getJwtClaim(ctx); ok && claim != nil {
+		requestInfo.jwtUser = claim.Subject
+		requestInfo.authenticated = true
+	}
+	rpcCtx := context.WithValue(ctx.Request.Context(), httpRPCRequestKey{}, requestInfo)
 	if execUser, errReason := svr.resolveExecUser(ctx); errReason == "" && execUser != "" {
 		rpcCtx = contextWithModelUser(rpcCtx, execUser)
 	}
@@ -2630,7 +2652,6 @@ func (svr *httpd) handleRpcCore(ctx *gin.Context, allowedMethods map[string]bool
 		case paramType == ginContextType:
 			return reflect.ValueOf(ctx), true
 		case paramType == contextType:
-			// Pass gin.Context as context.Context to preserve requester information.
 			return reflect.ValueOf(rpcCtx), true
 		default:
 			return reflect.Value{}, false

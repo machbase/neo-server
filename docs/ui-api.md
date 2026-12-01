@@ -8,6 +8,18 @@ File API paths remain workspace-relative: `/web/api/files/a.txt` maps to JSH
 [workspace filesystem](./workspace-filesystem.md) for mount configuration,
 runtime visibility, and compatibility notes.
 
+## Request cancellation
+
+Disconnecting a client cancels request-scoped database operations, watch
+streams, and RPC operations that honor their context. Waiting for an available
+database pool connection and for an append queue slot is cancellable. The
+database client's underlying network connection establishment may not stop
+immediately when canceled.
+
+Cancellation does not roll back rows already inserted or queued for append;
+queued append rows can still be written by the shared worker. Accepted
+background backups continue independently of the HTTP request.
+
 ## Terminal WebSocket
 
 `GET /web/api/term/:term_id/data?token=<access-token>` upgrades to a WebSocket.

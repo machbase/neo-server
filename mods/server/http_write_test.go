@@ -3,11 +3,16 @@ package server
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"net/textproto"
 	"net/url"
 	"os"
@@ -15,9 +20,111 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+	"github.com/machbase/neo-server/v8/mods/logging"
 	"github.com/machbase/neo-server/v8/spi"
 	"github.com/stretchr/testify/require"
 )
+
+type cancelWriteConnector struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c *cancelWriteConnector) Connect(context.Context) (driver.Conn, error) {
+	return &cancelWriteConn{connector: c}, nil
+}
+
+func (c *cancelWriteConnector) Driver() driver.Driver { return c }
+
+func (c *cancelWriteConnector) Open(string) (driver.Conn, error) {
+	return &cancelWriteConn{connector: c}, nil
+}
+
+type cancelWriteConn struct {
+	connector *cancelWriteConnector
+}
+
+func (c *cancelWriteConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("unexpected prepare")
+}
+func (c *cancelWriteConn) Close() error { return nil }
+func (c *cancelWriteConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("unexpected transaction")
+}
+func (c *cancelWriteConn) ExecContext(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
+	close(c.connector.started)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-c.connector.release:
+		return nil, errors.New("test released")
+	}
+}
+
+func TestHandleWriteRequestCancellation(t *testing.T) {
+	for _, phase := range []string{"connect", "execute"} {
+		t.Run(phase, func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			defer close(release)
+			users := make(chan string, 1)
+			svr := &httpd{log: logging.GetLog("test-http-write")}
+			if phase == "connect" {
+				svr.connectUser = func(ctx context.Context, user string) (*sql.Conn, error) {
+					users <- user
+					close(started)
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-release:
+						return nil, errors.New("test released")
+					}
+				}
+			} else {
+				db := sql.OpenDB(&cancelWriteConnector{started: started, release: release})
+				defer db.Close()
+				svr.connectUser = func(ctx context.Context, user string) (*sql.Conn, error) {
+					users <- user
+					return db.Conn(ctx)
+				}
+			}
+			router := gin.New()
+			router.POST("/write/:table", func(c *gin.Context) {
+				c.Set("api-token-authenticated", true)
+				c.Set("api-token-user", "alice")
+				svr.handleWrite(c)
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req := httptest.NewRequest(http.MethodPost, "/write/T?db=FACTORY", strings.NewReader("1\n")).WithContext(ctx)
+			req.Header.Set("Content-Type", "text/csv")
+			recorder := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				router.ServeHTTP(recorder, req)
+			}()
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("database operation did not start")
+			}
+			require.Equal(t, "alice", <-users)
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("database operation did not stop")
+			}
+			if phase == "execute" {
+				require.Contains(t, recorder.Body.String(), "context canceled")
+			} else {
+				require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+			}
+		})
+	}
+}
 
 type multipartTestFile struct {
 	fieldName   string

@@ -14,6 +14,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -23,13 +24,221 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gofrs/uuid/v5"
+	"github.com/golang-jwt/jwt/v4"
+	"github.com/machbase/neo-server/v8/jsh/service"
 	"github.com/machbase/neo-server/v8/mods/logging"
 	"github.com/machbase/neo-server/v8/mods/tql"
 	"github.com/machbase/neo-server/v8/mods/util"
 	"github.com/machbase/neo-server/v8/spi"
+	"github.com/machbase/neo-server/v8/spi/machsvr"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+func TestHttpCancellationRealDatabase(t *testing.T) {
+	if os.Getenv("NEO_HTTP_CANCELLATION_TEST") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestHttpCancellationRealDatabase$", "-test.v")
+		cmd.Env = append(os.Environ(), "GO_WANT_DO_RESTORE_HELPER=1", "NEO_HTTP_CANCELLATION_TEST=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+
+	_, file, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	dir, err := os.MkdirTemp(filepath.Join(filepath.Dir(file), "../../tmp"), "http-cancellation-")
+	require.NoError(t, err)
+	defer os.RemoveAll(dir)
+	testServer := &machsvr.TestServer{}
+	testServer.StartServer(filepath.Join(dir, "database"))
+	defer testServer.StopServer()
+	defer spi.CleanUp()
+	tql.Init()
+	defer tql.Deinit()
+	spi.StartMetrics()
+	defer spi.StopMetrics()
+	spi.StartAppendWorkers()
+	defer spi.StopAppendWorkers()
+	db, err := spi.DefaultPool()
+	require.NoError(t, err)
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	_, err = conn.ExecContext(t.Context(), "CREATE LOG TABLE HTTP_CANCEL_TEST (VALUE INTEGER)")
+	require.NoError(t, err)
+	_, err = conn.ExecContext(t.Context(), "CREATE USER HTTP_CANCEL_USER IDENTIFIED BY 'password'")
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+
+	svr := &httpd{log: logging.GetLog("test-http-cancellation")}
+	controller := &service.Controller{}
+	authServer := &Server{httpd: svr, log: logging.GetLog("test-http-cancellation-auth")}
+	controller.RegisterJsonRpcHandler("sshkey.list", authServer.listSshKeys)
+	controller.RegisterJsonRpcHandler("sshkey.delete", authServer.deleteSshKey)
+	svr.serviceController = controller
+	router := svr.Router()
+	type requestKey struct{}
+	router.GET("/context-test", func(c *gin.Context) {
+		c.Set("gin-value", "gin")
+		require.Equal(t, "gin", c.Value("gin-value"))
+		require.Equal(t, "request", c.Value(requestKey{}))
+		require.ErrorIs(t, c.Err(), context.Canceled)
+		select {
+		case <-c.Done():
+		default:
+			t.Error("request cancellation was not propagated")
+		}
+	})
+	fallbackCtx, cancelFallback := context.WithCancel(context.WithValue(context.Background(), requestKey{}, "request"))
+	cancelFallback()
+	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/context-test", nil).WithContext(fallbackCtx))
+	router.POST("/write/:table", svr.handleWrite)
+	router.GET("/query", svr.handleQuery)
+	router.POST("/tql", svr.handleTqlQuery)
+	router.POST("/rpc/:user", func(ctx *gin.Context) {
+		if user := ctx.Param("user"); user != "anonymous" {
+			ctx.Set("jwt-claim", &jwt.RegisteredClaims{Subject: user})
+		}
+		svr.handleHttpRpc(ctx)
+	})
+	watchDone := make(chan struct{})
+	router.GET("/watch/:table", func(ctx *gin.Context) {
+		defer close(watchDone)
+		svr.handleWatchQuery(ctx)
+	})
+	ts := httptest.NewServer(router)
+	defer ts.Close()
+
+	callRPC := func(user, body string) gjson.Result {
+		t.Helper()
+		rsp, err := http.Post(ts.URL+"/rpc/"+user, "application/json", strings.NewReader(body))
+		require.NoError(t, err)
+		defer rsp.Body.Close()
+		result, err := io.ReadAll(rsp.Body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, rsp.StatusCode)
+		return gjson.ParseBytes(result)
+	}
+	listRequest := `{"jsonrpc":"2.0","id":1,"method":"sshkey.list","params":[]}`
+	sysKeys := callRPC("sys", listRequest)
+	require.Greater(t, len(sysKeys.Get("result").Array()), 0, sysKeys.String())
+	fingerprint := sysKeys.Get("result.0.Fingerprint").String()
+	require.NotEmpty(t, fingerprint)
+	userKeys := callRPC("HTTP_CANCEL_USER", listRequest)
+	require.Empty(t, userKeys.Get("result").Array(), userKeys.String())
+	deleteRequest, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "sshkey.delete", "params": []any{fingerprint},
+	})
+	require.NoError(t, err)
+	deleteResult := callRPC("HTTP_CANCEL_USER", string(deleteRequest))
+	require.Contains(t, deleteResult.Get("error.message").String(), "key not found", deleteResult.String())
+	require.Equal(t, fingerprint, callRPC("sys", listRequest).Get("result.0.Fingerprint").String())
+	require.Contains(t, callRPC("anonymous", listRequest).Get("error.message").String(), "unauthenticated")
+
+	db.SetMaxOpenConns(1)
+	held, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer held.Close()
+	waitCount := db.Stats().WaitCount
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, "/write/HTTP_CANCEL_TEST?format=csv", strings.NewReader("1\n")).WithContext(ctx)
+	req.Header.Set("Content-Type", "text/csv")
+	recorder := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		router.ServeHTTP(recorder, req)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for db.Stats().WaitCount == waitCount && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.Greater(t, db.Stats().WaitCount, waitCount)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("write did not stop while waiting for a connection")
+	}
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	require.NoError(t, held.Close())
+	db.SetMaxOpenConns(0)
+
+	write := func(value string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/write/HTTP_CANCEL_TEST?format=csv", strings.NewReader(value+"\n"))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "text/csv")
+		rsp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer rsp.Body.Close()
+		body, err := io.ReadAll(rsp.Body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, rsp.StatusCode, string(body))
+		require.True(t, gjson.GetBytes(body, "success").Bool(), string(body))
+	}
+	write("1")
+	tqlRsp, err := http.Post(ts.URL+"/tql", "text/plain", strings.NewReader("FAKE(linspace(0,1,2))\nCSV()"))
+	require.NoError(t, err)
+	tqlBody, err := io.ReadAll(tqlRsp.Body)
+	require.NoError(t, err)
+	require.NoError(t, tqlRsp.Body.Close())
+	require.Equal(t, http.StatusOK, tqlRsp.StatusCode)
+	require.Equal(t, "0\n1\n\n", string(tqlBody))
+	rsp, err := http.Get(ts.URL + "/query?q=" + url.QueryEscape("SELECT VALUE FROM HTTP_CANCEL_TEST"))
+	require.NoError(t, err)
+	queryBody, err := io.ReadAll(rsp.Body)
+	require.NoError(t, err)
+	require.NoError(t, rsp.Body.Close())
+	require.Equal(t, http.StatusOK, rsp.StatusCode)
+	require.EqualValues(t, 1, gjson.GetBytes(queryBody, "data.rows.0.0").Int(), string(queryBody))
+
+	watchCtx, stopWatch := context.WithTimeout(context.Background(), 8*time.Second)
+	defer stopWatch()
+	watchReq, err := http.NewRequestWithContext(watchCtx, http.MethodGet, ts.URL+"/watch/HTTP_CANCEL_TEST?period=1s&keep-alive=1s", nil)
+	require.NoError(t, err)
+	watchRsp, err := http.DefaultClient.Do(watchReq)
+	require.NoError(t, err)
+	defer watchRsp.Body.Close()
+	require.Equal(t, http.StatusOK, watchRsp.StatusCode)
+	reader := bufio.NewReader(watchRsp.Body)
+	line, err := reader.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, ": keep-alive", strings.TrimSpace(line))
+	write("2")
+	for {
+		line, err = reader.ReadString('\n')
+		require.NoError(t, err)
+		if strings.HasPrefix(line, "data: ") {
+			require.EqualValues(t, 2, gjson.Get(strings.TrimPrefix(line, "data: "), "VALUE").Int(), line)
+			break
+		}
+	}
+	stopWatch()
+	select {
+	case <-watchDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watch did not stop after cancellation")
+	}
+
+	appendReq, err := http.NewRequest(http.MethodPost, ts.URL+"/write/HTTP_CANCEL_TEST?format=csv&method=append&header=columns", strings.NewReader("VALUE\n3\n"))
+	require.NoError(t, err)
+	appendReq.Header.Set("Content-Type", "text/csv")
+	appendRsp, err := http.DefaultClient.Do(appendReq)
+	require.NoError(t, err)
+	appendBody, err := io.ReadAll(appendRsp.Body)
+	require.NoError(t, err)
+	require.NoError(t, appendRsp.Body.Close())
+	require.Equal(t, http.StatusOK, appendRsp.StatusCode, string(appendBody))
+	require.True(t, gjson.GetBytes(appendBody, "success").Bool(), string(appendBody))
+	spi.FlushAppendWorkers("", "", "HTTP_CANCEL_TEST")
+	rsp, err = http.Get(ts.URL + "/query?q=" + url.QueryEscape("SELECT VALUE FROM HTTP_CANCEL_TEST WHERE VALUE = 3"))
+	require.NoError(t, err)
+	queryBody, err = io.ReadAll(rsp.Body)
+	require.NoError(t, err)
+	require.NoError(t, rsp.Body.Close())
+	require.EqualValues(t, 3, gjson.GetBytes(queryBody, "data.rows.0.0").Int(), string(queryBody))
+}
 
 func TestHttpQueryUsesJWTCurrentUser(t *testing.T) {
 	username := fmt.Sprintf("query_user_%d", time.Now().UnixNano())
