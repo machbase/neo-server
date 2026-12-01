@@ -1360,115 +1360,203 @@ func (svr *httpd) handleTermData(ctx *gin.Context) {
 	defer func() {
 		svr.log.Debugf("term %s unregister %s", termKey, termAddress)
 		terminals.Unregister(termKey)
-		if term != nil {
-			term.Close()
-		}
-	}()
-
-	onceCloseMessage := sync.Once{}
-
-	go func() {
-		defer func() {
-			if e := recover(); e != nil {
-				svr.log.Errorf("term %s recover %s", termKey, e)
-			}
-		}()
-		b := [termBuffSize]byte{}
-		for {
-			n, err := term.Stdout.Read(b[:])
-			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("\r\nError: %s\r\n", err.Error())))
-					conn.WriteControl(websocket.CloseMessage, []byte{}, time.Now().Add(200*time.Millisecond))
-					svr.log.Errorf("term %s error %s", termKey, err.Error())
-				} else {
-					onceCloseMessage.Do(func() {
-						conn.WriteMessage(websocket.TextMessage, []byte("\r\nclosed.\r\n"))
-						conn.WriteControl(websocket.CloseMessage, []byte{}, time.Now().Add(200*time.Millisecond))
-					})
-				}
-				return
-			}
-			if n == 0 {
-				continue
-			}
-			conn.WriteMessage(websocket.BinaryMessage, b[:n])
-		}
-	}()
-
-	go func() {
-		defer func() {
-			if e := recover(); e != nil {
-				svr.log.Errorf("term %s recover %s", termKey, e)
-			}
-		}()
-		b := [termBuffSize]byte{}
-		for {
-			n, err := term.Stderr.Read(b[:])
-			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("\r\nError: %s\r\n", err.Error())))
-					conn.WriteControl(websocket.CloseMessage, []byte{}, time.Now().Add(200*time.Millisecond))
-					svr.log.Errorf("term %s error %s", termKey, err.Error())
-				} else {
-					onceCloseMessage.Do(func() {
-						conn.WriteMessage(websocket.TextMessage|websocket.CloseMessage, []byte("\r\nclosed.\r\n"))
-						conn.WriteControl(websocket.CloseMessage, []byte{}, time.Now().Add(200*time.Millisecond))
-					})
-				}
-				return
-			}
-			if n == 0 {
-				continue
-			}
-			conn.WriteMessage(websocket.BinaryMessage, b[:n])
-		}
+		term.Close()
 	}()
 
 	ticker := time.NewTicker(30 * time.Second)
-	tickerStop := make(chan bool, 1)
+	tickerStop := make(chan struct{})
+	tickerDone := make(chan struct{})
 	defer func() {
 		ticker.Stop()
-		tickerStop <- true
 		close(tickerStop)
+		<-tickerDone
 	}()
 
 	go func() {
+		defer close(tickerDone)
 		for {
 			select {
 			case <-ticker.C:
-				term.session.SendRequest("no-op", false, []byte{})
+				if _, err := term.session.SendRequest("no-op", false, []byte{}); err != nil {
+					svr.log.Debugf("term %s keepalive: %s", termKey, err.Error())
+					return
+				}
 			case <-tickerStop:
 				return
 			}
 		}
 	}()
 
+	interruptTerm := func() {
+		// Interrupt blocked SSH reads and writes before closing the session's stdin.
+		if err := term.conn.Close(); err != nil {
+			svr.log.Debugf("term %s ssh close: %s", termKey, err.Error())
+		}
+	}
+	svr.serveWebTerm(conn, term.Stdout, term.Stderr, term.Stdin, interruptTerm, termKey, termIdleTimeout)
+}
+
+type webTermWriter struct {
+	conn   *websocket.Conn
+	mu     sync.Mutex
+	closed bool
+}
+
+func (w *webTermWriter) write(messageType int, message []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return websocket.ErrCloseSent
+	}
+	if err := w.conn.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		return err
+	}
+	return w.conn.WriteMessage(messageType, message)
+}
+
+func (w *webTermWriter) finish(message string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	err := w.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	if err == nil {
+		err = w.conn.WriteMessage(websocket.TextMessage, []byte(message))
+	}
+	closeErr := w.conn.WriteControl(websocket.CloseMessage, nil, time.Now().Add(200*time.Millisecond))
+	return errors.Join(err, closeErr)
+}
+
+func (svr *httpd) serveWebTerm(conn *websocket.Conn, stdout, stderr io.Reader, stdin io.Writer, interruptTerm func(), termKey string, idleTimeout time.Duration) {
+	writer := &webTermWriter{conn: conn}
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			close(done)
+			if err := conn.Close(); err != nil {
+				svr.log.Debugf("term %s websocket close: %s", termKey, err.Error())
+			}
+			interruptTerm()
+		})
+	}
+	stopped := func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+	finish := func(message string) {
+		if err := writer.finish(message); err != nil && !stopped() {
+			svr.log.Errorf("term %s websocket close message: %s", termKey, err.Error())
+		}
+		stop()
+	}
+
+	var output sync.WaitGroup
+	output.Add(2)
+	pump := func(reader io.Reader) {
+		defer output.Done()
+		defer func() {
+			if e := recover(); e != nil {
+				svr.log.Errorf("term %s recover %v", termKey, e)
+				stop()
+			}
+		}()
+		var b [termBuffSize]byte
+		for {
+			n, err := reader.Read(b[:])
+			if n > 0 {
+				if writeErr := writer.write(websocket.BinaryMessage, b[:n]); writeErr != nil {
+					if !stopped() {
+						svr.log.Errorf("term %s websocket write: %s", termKey, writeErr.Error())
+					}
+					stop()
+					return
+				}
+			}
+			if err != nil {
+				if !errors.Is(err, io.EOF) && !stopped() {
+					svr.log.Errorf("term %s error %s", termKey, err.Error())
+					finish(fmt.Sprintf("\r\nError: %s\r\n", err.Error()))
+				}
+				return
+			}
+		}
+	}
+	go pump(stdout)
+	go pump(stderr)
+	outputDone := make(chan struct{})
+	go func() {
+		defer close(outputDone)
+		output.Wait()
+		if !stopped() {
+			finish("\r\nclosed.\r\n")
+		}
+	}()
+
+	input := make(chan []byte, 1)
+	inputDone := make(chan struct{})
+	go func() {
+		defer close(inputDone)
+		for {
+			select {
+			case message := <-input:
+				n, err := stdin.Write(message)
+				if err == nil && n != len(message) {
+					err = io.ErrShortWrite
+				}
+				if err != nil {
+					if !errors.Is(err, io.EOF) && !stopped() {
+						svr.log.Errorf("%s term error %T %s", termKey, err, err.Error())
+						finish(fmt.Sprintf("\r\nError: %s\r\n", err.Error()))
+					} else {
+						stop()
+					}
+					return
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+
+readLoop:
 	for {
-		if termIdleTimeout > 0 {
-			conn.SetReadDeadline(time.Now().Add(termIdleTimeout))
+		if idleTimeout > 0 {
+			if err := conn.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
+				svr.log.Errorf("term %s websocket read deadline: %s", termKey, err.Error())
+				break
+			}
 		}
 		_, message, err := conn.ReadMessage()
 		if err != nil {
 			if closeErr, ok := err.(*websocket.CloseError); ok {
 				svr.log.Debugf("term %s closed by websocket %d %s", termKey, closeErr.Code, closeErr.Text)
-			} else if !errors.Is(err, io.EOF) {
+			} else if !errors.Is(err, io.EOF) && !stopped() {
 				svr.log.Errorf("term %s error %T %s", termKey, err, err.Error())
 			}
-			conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("\r\nconnection closed. %s\r\n", err.Error())))
-			conn.WriteControl(websocket.CloseMessage, []byte{}, time.Now().Add(200*time.Millisecond))
-			return
+			break
 		}
-		_, err = term.Stdin.Write(message)
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("\r\nError: %s\r\n", err.Error())))
-				conn.WriteControl(websocket.CloseMessage, []byte{}, time.Now().Add(200*time.Millisecond))
-				svr.log.Errorf("%s term error %T %s", termKey, err, err.Error())
-			}
-			return
+		timer := time.NewTimer(30 * time.Second)
+		select {
+		case input <- message:
+			timer.Stop()
+		case <-done:
+			timer.Stop()
+			break readLoop
+		case <-timer.C:
+			svr.log.Errorf("term %s input blocked", termKey)
+			break readLoop
 		}
 	}
+	stop()
+	<-outputDone
+	<-inputDone
 }
 
 func (svr *httpd) handleTermWindowSize(ctx *gin.Context) {

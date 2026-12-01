@@ -8,6 +8,18 @@ File API paths remain workspace-relative: `/web/api/files/a.txt` maps to JSH
 [workspace filesystem](./workspace-filesystem.md) for mount configuration,
 runtime visibility, and compatibility notes.
 
+## Terminal WebSocket
+
+`GET /web/api/term/:term_id/data?token=<access-token>` upgrades to a WebSocket.
+Terminal output uses binary frames; termination and error notifications use text
+frames. Each output stream retains its own byte order, but stdout and stderr
+have no guaranteed ordering relative to each other.
+
+The connection closes if a WebSocket write takes more than 30 seconds or an
+input message cannot be handed to the SSH input worker within 30 seconds.
+Disconnecting the client also interrupts the SSH session, including a blocked
+input write.
+
 ## LOGIN
 
 ### POST /web/api/login
