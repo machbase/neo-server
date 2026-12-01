@@ -20,6 +20,15 @@ Cancellation does not roll back rows already inserted or queued for append;
 queued append rows can still be written by the shared worker. Accepted
 background backups continue independently of the HTTP request.
 
+## HTTP server shutdown
+
+Shutdown stops accepting new requests, closes upgraded connections (including
+terminal, console, MQTT and proxied WebSockets), and gives active HTTP requests
+up to three seconds to finish. Forced closure of remaining HTTP connections is
+then initiated. Handlers that do not respond to cancellation may continue
+unwinding after this deadline. Upgraded connections may close without a
+WebSocket close frame.
+
 ## Terminal WebSocket
 
 `GET /web/api/term/:term_id/data?token=<access-token>` upgrades to a WebSocket.

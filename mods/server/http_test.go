@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -39,6 +40,7 @@ import (
 	"github.com/machbase/neo-server/v8/mods/eventbus"
 	"github.com/machbase/neo-server/v8/mods/logging"
 	"github.com/machbase/neo-server/v8/mods/util"
+	"github.com/machbase/neo-server/v8/mods/util/metric"
 	"github.com/machbase/neo-server/v8/spi"
 	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/stretchr/testify/assert"
@@ -5183,6 +5185,7 @@ func TestHTTPDisconnectCancelsSQL(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+
 	_, err = conn.ExecContext(t.Context(), "INSERT INTO "+table+" VALUES (1)")
 	require.NoError(t, err)
 	// The aggregate cannot return its first row until the large join completes.
@@ -5353,4 +5356,590 @@ func closeLogOnCleanup(t *testing.T, log logging.Log) {
 	t.Cleanup(func() {
 		require.NoError(t, closer.Close())
 	})
+}
+
+func lifecycleTestMetrics(t *testing.T) {
+	t.Helper()
+	if os.Getenv("GO_WANT_DO_RESTORE_HELPER") == "1" {
+		previous := spi.SetCollector(metric.NewCollector())
+		t.Cleanup(func() { spi.SetCollector(previous) })
+	}
+}
+
+func TestHTTPLifecycleStartRollback(t *testing.T) {
+	lifecycleTestMetrics(t)
+	first, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	firstAddr := first.Addr().String()
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer occupied.Close()
+	require.NoError(t, first.Close())
+
+	svr, err := NewHttp(WithHttpListenAddress("tcp://"+firstAddr, "tcp://"+occupied.Addr().String()))
+	require.NoError(t, err)
+	require.Error(t, svr.Start())
+	require.Empty(t, svr.AdvertiseAddress())
+	svr.Stop()
+	rebound, err := net.Listen("tcp", firstAddr)
+	require.NoError(t, err)
+	require.NoError(t, rebound.Close())
+
+	require.NoError(t, occupied.Close())
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	require.ErrorContains(t, svr.Start(), "already started")
+	for _, l := range svr.listeners {
+		rsp, err := http.Get("http://" + l.Addr().String() + "/")
+		require.NoError(t, err)
+		require.NoError(t, rsp.Body.Close())
+	}
+	svr.Stop()
+	svr.Stop()
+	require.Empty(t, svr.AdvertiseAddress())
+	require.NoError(t, svr.Start())
+	svr.Stop()
+}
+
+type lifecycleBaseLog interface {
+	logging.Log
+}
+
+type lifecycleTestLog struct {
+	lifecycleBaseLog
+	errors chan string
+}
+
+func (l *lifecycleTestLog) Errorf(format string, args ...any) {
+	l.errors <- fmt.Sprintf(format, args...)
+}
+
+func TestHTTPLifecycleServeError(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	require.NoError(t, listener.Close())
+	logger := &lifecycleTestLog{lifecycleBaseLog: logging.GetLog("test-http-serve"), errors: make(chan string, 1)}
+	svr := &httpd{log: logger}
+	svr.serveHTTP(&http.Server{}, listener)
+	select {
+	case message := <-logger.errors:
+		require.Contains(t, message, "HTTP listener")
+		require.Contains(t, message, "closed network connection")
+	default:
+		t.Fatal("unexpected listener failure was not logged")
+	}
+	listener, err = net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := &http.Server{}
+	require.NoError(t, server.Close())
+	svr.serveHTTP(server, listener)
+	select {
+	case message := <-logger.errors:
+		t.Fatalf("normal shutdown logged as a listener failure: %s", message)
+	default:
+	}
+}
+
+func TestHTTPLifecycleGracefulRequest(t *testing.T) {
+	lifecycleTestMetrics(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	svr, err := NewHttp(
+		WithHttpListenAddress("tcp://127.0.0.1:0"),
+		WithHttpMqttWsHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(started)
+			<-release
+			w.WriteHeader(http.StatusNoContent)
+		}),
+	)
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	result := make(chan error, 1)
+	go func() {
+		rsp, err := http.Get(svr.AdvertiseAddress() + "/web/api/mqtt")
+		if err == nil {
+			if rsp.StatusCode != http.StatusNoContent {
+				err = fmt.Errorf("unexpected status: %s", rsp.Status)
+			}
+			rsp.Body.Close()
+		}
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("request did not start")
+	}
+	stopped := make(chan struct{})
+	go func() { svr.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("shutdown did not wait for the active request")
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("request did not finish")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not finish")
+	}
+}
+
+func TestHTTPLifecycleClosesUpgradedConnections(t *testing.T) {
+	lifecycleTestMetrics(t)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	oldKey := spi.DefaultKey()
+	spi.SetDefaultKey("sys", key)
+	t.Cleanup(func() { spi.SetDefaultKey("sys", oldKey) })
+	sshListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer sshListener.Close()
+	sshStarted := make(chan struct{})
+	sshClosed := make(chan struct{})
+	go func() {
+		conn, err := sshListener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		close(sshStarted)
+		io.Copy(io.Discard, conn)
+		close(sshClosed)
+	}()
+
+	proxyClosed := make(chan struct{})
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.ReadMessage()
+		close(proxyClosed)
+	}))
+	defer target.Close()
+	pm := NewProxyManager()
+	_, err = pm.Register(ProxyRegisterRequest{Service: "demo", Prefix: "/ws/", Target: target.URL})
+	require.NoError(t, err)
+	mqttStarted := make(chan struct{})
+	mqttClosed := make(chan struct{})
+	mqtt := &WsListener{
+		upgrader: &websocket.Upgrader{Subprotocols: []string{"mqtt"}},
+		establish: func(_ string, conn net.Conn) error {
+			close(mqttStarted)
+			io.Copy(io.Discard, conn)
+			close(mqttClosed)
+			return nil
+		},
+	}
+	auth := &Server{neoShellAddress: sshListener.Addr().String(), proxyMgr: pm}
+	svr, err := NewHttp(
+		WithHttpListenAddress("tcp://127.0.0.1:0"),
+		WithHttpAuthServer(auth, false),
+		WithHttpMqttWsHandlerFunc(mqtt.WsHandler),
+	)
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	token, _, _, err := svr.issueAccessToken("sys")
+	require.NoError(t, err)
+	base := "ws" + strings.TrimPrefix(svr.AdvertiseAddress(), "http")
+	dial := func(path string) *websocket.Conn {
+		conn, _, err := websocket.DefaultDialer.Dial(base+path, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	console := dial("/web/api/console/lifecycle/data?token=" + url.QueryEscape(token))
+	require.Eventually(t, func() bool {
+		return eventbus.Default.HasCallback("console:sys:lifecycle")
+	}, time.Second, 10*time.Millisecond)
+	term := dial("/web/api/term/lifecycle/data?token=" + url.QueryEscape(token))
+	select {
+	case <-sshStarted:
+	case <-time.After(time.Second):
+		t.Fatal("terminal SSH connection did not start")
+	}
+	mqttConn := dial("/web/api/mqtt")
+	select {
+	case <-mqttStarted:
+	case <-time.After(time.Second):
+		t.Fatal("MQTT WebSocket did not start")
+	}
+	proxy := dial("/web/services/demo/ws/echo")
+	tracker := svr.connections
+	require.Eventually(t, func() bool {
+		tracker.mu.Lock()
+		defer tracker.mu.Unlock()
+		return len(tracker.hijacked) == 4
+	}, time.Second, 10*time.Millisecond)
+	svr.Stop()
+	for _, conn := range []*websocket.Conn{console, term, mqttConn, proxy} {
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+		_, _, err := conn.ReadMessage()
+		require.Error(t, err)
+		var netErr net.Error
+		require.False(t, errors.As(err, &netErr) && netErr.Timeout(), "%v", err)
+	}
+	for _, done := range []<-chan struct{}{sshClosed, mqttClosed, proxyClosed} {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("upgraded connection did not release its backend")
+		}
+	}
+	require.Eventually(t, func() bool {
+		return !eventbus.Default.HasCallback("console:sys:lifecycle")
+	}, time.Second, 10*time.Millisecond)
+	tracker.mu.Lock()
+	remaining := len(tracker.hijacked)
+	tracker.mu.Unlock()
+	require.Zero(t, remaining)
+}
+
+func TestHTTPLifecycleShutdownDuringUpgrade(t *testing.T) {
+	lifecycleTestMetrics(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	svr, err := NewHttp(
+		WithHttpListenAddress("tcp://127.0.0.1:0"),
+		WithHttpMqttWsHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-release
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err == nil {
+				defer conn.Close()
+				conn.ReadMessage()
+			}
+		}),
+	)
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	tracker := svr.connections
+	result := make(chan *websocket.Conn, 1)
+	go func() {
+		conn, _, _ := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(svr.AdvertiseAddress(), "http")+"/web/api/mqtt", nil)
+		result <- conn
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("upgrade handler did not start")
+	}
+	stopped := make(chan struct{})
+	go func() { svr.Stop(); close(stopped) }()
+	select {
+	case <-tracker.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not start")
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case conn := <-result:
+		if conn != nil {
+			defer conn.Close()
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+			_, _, err := conn.ReadMessage()
+			require.Error(t, err)
+			var netErr net.Error
+			require.False(t, errors.As(err, &netErr) && netErr.Timeout(), "%v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("upgrade did not finish")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not finish")
+	}
+}
+
+func TestHTTPLifecycleShutdownTimeout(t *testing.T) {
+	lifecycleTestMetrics(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	svr, err := NewHttp(
+		WithHttpListenAddress("tcp://127.0.0.1:0"),
+		WithHttpMqttWsHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(started)
+			<-release
+		}),
+	)
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	tracker := svr.connections
+	requestDone := make(chan error, 1)
+	go func() {
+		rsp, err := http.Get(svr.AdvertiseAddress() + "/web/api/mqtt")
+		if err == nil {
+			rsp.Body.Close()
+			requestDone <- fmt.Errorf("request unexpectedly returned %s", rsp.Status)
+			return
+		}
+		requestDone <- nil
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("request did not start")
+	}
+	tick := time.Now()
+	svr.Stop()
+	require.GreaterOrEqual(t, time.Since(tick), 2500*time.Millisecond)
+	require.Less(t, time.Since(tick), 5*time.Second)
+	select {
+	case err := <-requestDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("forced close did not release the client")
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case <-tracker.idle:
+	case <-time.After(time.Second):
+		t.Fatal("released handler did not finish")
+	}
+}
+
+func TestHTTPLifecycleImmediateConcurrentStop(t *testing.T) {
+	lifecycleTestMetrics(t)
+	svr, err := NewHttp(WithHttpListenAddress("tcp://127.0.0.1:0"))
+	require.NoError(t, err)
+	for range 20 {
+		require.NoError(t, svr.Start())
+		address := svr.listeners[0].Addr().String()
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() { defer wg.Done(); svr.Stop() }()
+		}
+
+		wg.Wait()
+		listener, err := net.Listen("tcp", address)
+		require.NoError(t, err)
+		require.NoError(t, listener.Close())
+	}
+}
+
+func TestHTTPLifecycleClosesActiveTerminal(t *testing.T) {
+	lifecycleTestMetrics(t)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	oldKey := spi.DefaultKey()
+	spi.SetDefaultKey("sys", key)
+	t.Cleanup(func() { spi.SetDefaultKey("sys", oldKey) })
+	signer, err := ssh.NewSignerFromKey(key)
+	require.NoError(t, err)
+	config := &ssh.ServerConfig{NoClientAuth: true}
+	config.AddHostKey(signer)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	sshDone := make(chan struct{})
+	sshErr := make(chan error, 1)
+	go func() {
+		defer close(sshDone)
+		raw, err := listener.Accept()
+		if err != nil {
+			sshErr <- err
+			return
+		}
+		conn, channels, requests, err := ssh.NewServerConn(raw, config)
+		if err != nil {
+			raw.Close()
+			sshErr <- err
+			return
+		}
+		defer conn.Close()
+		go ssh.DiscardRequests(requests)
+		channel, ok := <-channels
+		if !ok {
+			sshErr <- errors.New("SSH session was not opened")
+			return
+		}
+		ch, sessionRequests, err := channel.Accept()
+		if err != nil {
+			sshErr <- err
+			return
+		}
+		defer ch.Close()
+		go func() {
+			for req := range sessionRequests {
+				if req.WantReply {
+					req.Reply(true, nil)
+				}
+			}
+		}()
+		conn.Wait()
+	}()
+	auth := &Server{neoShellAddress: listener.Addr().String()}
+	svr, err := NewHttp(WithHttpListenAddress("tcp://127.0.0.1:0"), WithHttpAuthServer(auth, false))
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	token, _, _, err := svr.issueAccessToken("sys")
+	require.NoError(t, err)
+	client, _, err := websocket.DefaultDialer.Dial(
+		"ws"+strings.TrimPrefix(svr.AdvertiseAddress(), "http")+"/web/api/term/active-lifecycle/data?token="+url.QueryEscape(token), nil)
+	require.NoError(t, err)
+	defer client.Close()
+	require.Eventually(t, func() bool {
+		_, found := terminals.Find("sys-active-lifecycle")
+		return found
+	}, 2*time.Second, 10*time.Millisecond)
+	svr.Stop()
+	select {
+	case <-sshDone:
+	case <-time.After(time.Second):
+		t.Fatal("terminal SSH session did not stop")
+	}
+	select {
+	case err := <-sshErr:
+		require.NoError(t, err)
+	default:
+	}
+	_, found := terminals.Find("sys-active-lifecycle")
+	require.False(t, found)
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(time.Second)))
+	_, _, err = client.ReadMessage()
+	require.Error(t, err)
+}
+
+func TestHTTPLifecycleForgetsClosedUpgrade(t *testing.T) {
+	lifecycleTestMetrics(t)
+	svr, err := NewHttp(WithHttpListenAddress("tcp://127.0.0.1:0"))
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	token, _, _, err := svr.issueAccessToken("sys")
+	require.NoError(t, err)
+	client, _, err := websocket.DefaultDialer.Dial(
+		"ws"+strings.TrimPrefix(svr.AdvertiseAddress(), "http")+"/web/api/console/forget-lifecycle/data?token="+url.QueryEscape(token), nil)
+	require.NoError(t, err)
+	tracker := svr.connections
+	require.Eventually(t, func() bool {
+		tracker.mu.Lock()
+		defer tracker.mu.Unlock()
+		return len(tracker.hijacked) == 1
+	}, time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return eventbus.Default.HasCallback("console:sys:forget-lifecycle")
+	}, time.Second, 10*time.Millisecond)
+	require.NoError(t, client.Close())
+	require.Eventually(t, func() bool {
+		tracker.mu.Lock()
+		defer tracker.mu.Unlock()
+		return len(tracker.hijacked) == 0
+	}, time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return !eventbus.Default.HasCallback("console:sys:forget-lifecycle")
+	}, time.Second, 10*time.Millisecond)
+}
+
+func TestHTTPLifecycleProxyPreservesHalfClose(t *testing.T) {
+	lifecycleTestMetrics(t)
+	backendResult := make(chan error, 1)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			backendResult <- err
+			return
+		}
+		defer conn.Close()
+		if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n"); err != nil {
+			backendResult <- err
+			return
+		}
+		if err := rw.Flush(); err != nil {
+			backendResult <- err
+			return
+		}
+		if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+			backendResult <- err
+			return
+		}
+		data := make([]byte, 5)
+		if _, err := io.ReadFull(rw, data); err != nil {
+			backendResult <- err
+			return
+		}
+		if string(data) != "hello" {
+			backendResult <- fmt.Errorf("unexpected payload: %q", data)
+			return
+		}
+		backendResult <- nil
+	}))
+	defer target.Close()
+	pm := NewProxyManager()
+	_, err := pm.Register(ProxyRegisterRequest{Service: "demo", Prefix: "/ws/", Target: target.URL})
+	require.NoError(t, err)
+	svr, err := NewHttp(WithHttpListenAddress("tcp://127.0.0.1:0"), WithHttpAuthServer(&Server{proxyMgr: pm}, false))
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(svr.AdvertiseAddress(), "http://"))
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+	_, err = io.WriteString(conn, "GET /web/services/demo/ws/echo HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n")
+	require.NoError(t, err)
+	reader := bufio.NewReader(conn)
+	req := &http.Request{Method: http.MethodGet}
+	rsp, err := http.ReadResponse(reader, req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, rsp.StatusCode)
+	_, err = reader.ReadByte()
+	require.ErrorIs(t, err, io.EOF)
+	_, err = io.WriteString(conn, "hello")
+	require.NoError(t, err)
+	select {
+	case err := <-backendResult:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("proxy did not forward data after backend half-close")
+	}
+}
+
+func TestHTTPLifecycleUnixListener(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix sockets are not supported")
+	}
+	lifecycleTestMetrics(t)
+	dir, err := os.MkdirTemp("", "http-u-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.Remove(dir)) })
+	socket := filepath.Join(dir, "http.sock")
+	svr, err := NewHttp(WithHttpListenAddress("unix://"+socket, "tcp://127.0.0.1:0"))
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+	rsp, err := client.Get("http://unix/web/")
+	require.NoError(t, err)
+	require.NoError(t, rsp.Body.Close())
+	svr.Stop()
+	_, err = os.Stat(socket)
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
