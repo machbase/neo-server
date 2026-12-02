@@ -8,6 +8,22 @@ File API paths remain workspace-relative: `/web/api/files/a.txt` maps to JSH
 [workspace filesystem](./workspace-filesystem.md) for mount configuration,
 runtime visibility, and compatibility notes.
 
+## Prometheus metrics
+
+`GET /debug/metrics` is subject to the debug endpoint's IP allowlist. IPv4
+loopback (`127.0.0.1`) is allowed; other remote IP addresses must match an
+address configured with `--http-allow-statz`.
+
+When `--http-statz-token` is nonempty, requests must also supply
+`Authorization: Bearer <token>`. Leading and trailing whitespace is removed
+from the configured token. An empty token disables bearer authentication, but
+does not bypass the IP allowlist.
+
+The token is process-wide. Starting another HTTP server successfully replaces
+it for all HTTP servers in the process, including when its configured token is
+empty; stopping a server does not restore the previous token. A failed start
+does not change the token.
+
 ## Request cancellation
 
 Disconnecting a client cancels request-scoped database operations, watch

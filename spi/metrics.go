@@ -195,6 +195,7 @@ var prefix string = "machbase"
 var metricsDest string
 var metricsDestMu sync.RWMutex
 var prometheusBearerToken string
+var prometheusBearerTokenMu sync.RWMutex
 
 const SERIES_ID_FINEST = "METRIC_2H"
 const SERIES_ID_FINE = "METRIC_2D12H"
@@ -240,10 +241,14 @@ func MetricsDestTable() string {
 }
 
 func PrometheusBearerToken() string {
+	prometheusBearerTokenMu.RLock()
+	defer prometheusBearerTokenMu.RUnlock()
 	return prometheusBearerToken
 }
 
 func SetPrometheusBearerToken(token string) {
+	prometheusBearerTokenMu.Lock()
+	defer prometheusBearerTokenMu.Unlock()
 	prometheusBearerToken = strings.TrimSpace(token)
 }
 
@@ -607,7 +612,7 @@ func HandlePrometheusMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 func allowPrometheusRequest(r *http.Request) bool {
-	token := strings.TrimSpace(prometheusBearerToken)
+	token := PrometheusBearerToken()
 	if token == "" {
 		return true
 	}

@@ -297,10 +297,6 @@ func (svr *httpd) Start() error {
 		gin.SetMode(gin.ReleaseMode)
 	}
 
-	if svr.statzToken == "" {
-		spi.SetPrometheusBearerToken(svr.statzToken)
-	}
-
 	listeners := make([]net.Listener, 0, len(svr.listenAddresses))
 	for _, listen := range svr.listenAddresses {
 		lsnr, err := util.MakeListener(listen)
@@ -314,6 +310,8 @@ func (svr *httpd) Start() error {
 		}
 		listeners = append(listeners, lsnr)
 	}
+
+	spi.SetPrometheusBearerToken(svr.statzToken)
 
 	connections := newHTTPConnections(svr.log)
 	connContext := func(ctx context.Context, c net.Conn) context.Context {

@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
 	"io/fs"
@@ -20,6 +21,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -39,6 +41,7 @@ import (
 	"github.com/machbase/neo-server/v8/jsh/service"
 	"github.com/machbase/neo-server/v8/mods/eventbus"
 	"github.com/machbase/neo-server/v8/mods/logging"
+	"github.com/machbase/neo-server/v8/mods/tql"
 	"github.com/machbase/neo-server/v8/mods/util"
 	"github.com/machbase/neo-server/v8/mods/util/metric"
 	"github.com/machbase/neo-server/v8/spi"
@@ -5363,6 +5366,129 @@ func lifecycleTestMetrics(t *testing.T) {
 	if os.Getenv("GO_WANT_DO_RESTORE_HELPER") == "1" {
 		previous := spi.SetCollector(metric.NewCollector())
 		t.Cleanup(func() { spi.SetCollector(previous) })
+	}
+}
+
+func TestPrometheusConfiguredHTTPStartup(t *testing.T) {
+	if os.Getenv("NEO_PROMETHEUS_START_TEST") != "1" {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPrometheusConfiguredHTTPStartup$")
+		cmd.Env = append(os.Environ(), "GO_WANT_DO_RESTORE_HELPER=1", "NEO_PROMETHEUS_START_TEST=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+
+	lifecycleTestMetrics(t)
+	tql.Init()
+	t.Cleanup(tql.Deinit)
+	t.Cleanup(util.RunShutdownHooks)
+	prevToken := spi.PrometheusBearerToken()
+	t.Cleanup(func() { spi.SetPrometheusBearerToken(prevToken) })
+	spi.SetPrometheusBearerToken("previous-token")
+
+	args := []string{"neo", "serve", "--http-statz-token", " configured-token ", "--http-allow-statz", "192.0.2.10"}
+	_, config, err := loadServerConfiguration(args, "edge", false, serverBootOptions{pname: "neo-test"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, " configured-token ", config.Http.StatzToken)
+	config.Http.Listeners = []string{"tcp://127.0.0.1:0"}
+	svr := &Server{Config: *config}
+	require.NoError(t, svr.startHttpServer())
+	require.Equal(t, "configured-token", spi.PrometheusBearerToken())
+
+	expvar.NewInt("machbase:prometheus_configured_http_test").Set(42)
+	path := "/debug/metrics?keys=machbase:prometheus_configured_http_test"
+	for _, tc := range []struct {
+		name   string
+		auth   string
+		status int
+	}{
+		{name: "missing", status: http.StatusUnauthorized},
+		{name: "wrong", auth: "Bearer wrong-token", status: http.StatusUnauthorized},
+		{name: "matching", auth: "Bearer configured-token", status: http.StatusOK},
+		{name: "case-insensitive scheme", auth: "bearer configured-token", status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, svr.httpd.AdvertiseAddress()+path, nil)
+			require.NoError(t, err)
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			rsp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer rsp.Body.Close()
+			require.Equal(t, tc.status, rsp.StatusCode)
+			if tc.status == http.StatusOK {
+				require.Contains(t, rsp.Header.Get("Content-Type"), "text/plain")
+				body, err := io.ReadAll(rsp.Body)
+				require.NoError(t, err)
+				require.Contains(t, string(body), "prometheus_configured_http_test 42 ")
+			}
+		})
+	}
+
+	router := svr.httpd.Router()
+	for _, tc := range []struct {
+		remote string
+		auth   string
+		status int
+	}{
+		{remote: "192.0.2.20:1234", auth: "Bearer configured-token", status: http.StatusForbidden},
+		{remote: "192.0.2.20:1234", status: http.StatusForbidden},
+		{remote: "192.0.2.10:1234", status: http.StatusUnauthorized},
+		{remote: "192.0.2.10:1234", auth: "Bearer configured-token", status: http.StatusOK},
+	} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = tc.remote
+		req.Header.Set("Authorization", tc.auth)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		require.Equal(t, tc.status, rec.Code)
+	}
+
+	second, err := NewHttp(WithHttpListenAddress("tcp://127.0.0.1:0"), WithHttpStatzToken(""))
+	require.NoError(t, err)
+	require.NoError(t, second.Start())
+	t.Cleanup(second.Stop)
+	rsp, err := http.Get(svr.httpd.AdvertiseAddress() + path)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, rsp.StatusCode)
+	require.NoError(t, rsp.Body.Close())
+	second.Stop()
+	require.Empty(t, spi.PrometheusBearerToken())
+	util.RunShutdownHooks()
+
+	spi.SetPrometheusBearerToken("previous-token")
+	_, config, err = loadServerConfiguration([]string{"neo", "serve"}, "edge", false, serverBootOptions{pname: "neo-test"}, nil)
+	require.NoError(t, err)
+	require.Empty(t, config.Http.StatzToken)
+	svr.Http.StatzToken = config.Http.StatzToken
+	require.NoError(t, svr.startHttpServer())
+	require.Empty(t, spi.PrometheusBearerToken())
+	rsp, err = http.Get(svr.httpd.AdvertiseAddress() + path)
+	require.NoError(t, err)
+	defer rsp.Body.Close()
+	require.Equal(t, http.StatusOK, rsp.StatusCode)
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.RemoteAddr = "192.0.2.20:1234"
+	rec := httptest.NewRecorder()
+	svr.httpd.Router().ServeHTTP(rec, req)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+}
+
+func TestPrometheusFailedStartPreservesToken(t *testing.T) {
+	prevToken := spi.PrometheusBearerToken()
+	t.Cleanup(func() { spi.SetPrometheusBearerToken(prevToken) })
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer occupied.Close()
+	for _, token := range []string{"", "new-token"} {
+		spi.SetPrometheusBearerToken("previous-token")
+		svr, err := NewHttp(WithHttpListenAddress("tcp://127.0.0.1:0", "tcp://"+occupied.Addr().String()), WithHttpStatzToken(token))
+		require.NoError(t, err)
+		require.Error(t, svr.Start())
+		require.Equal(t, "previous-token", spi.PrometheusBearerToken())
 	}
 }
 
