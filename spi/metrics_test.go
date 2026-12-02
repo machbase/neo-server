@@ -52,6 +52,36 @@ func TestMetricsDestTableConcurrentAccess(t *testing.T) {
 	wg.Wait()
 }
 
+func TestPrometheusBearerTokenConcurrentAccess(t *testing.T) {
+	prevToken := PrometheusBearerToken()
+	t.Cleanup(func() { SetPrometheusBearerToken(prevToken) })
+	SetPrometheusBearerToken("token")
+	req := httptest.NewRequest(http.MethodGet, "/debug/metrics", nil)
+	req.Header.Set("Authorization", "Bearer token")
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 1000 {
+				SetPrometheusBearerToken(" token ")
+			}
+		})
+		wg.Go(func() {
+			for range 1000 {
+				if got := PrometheusBearerToken(); got != "token" {
+					t.Errorf("unexpected token: %q", got)
+					return
+				}
+				if !allowPrometheusRequest(req) {
+					t.Error("matching token rejected")
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func TestHandleStatz(t *testing.T) {
 	metricKey := "custom:" + uuid.Must(uuid.NewV4()).String()
 	metricValue := expvar.NewInt(metricKey)
