@@ -2,7 +2,6 @@ package server
 
 import (
 	"bufio"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -85,26 +84,19 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 			errRsp(http.StatusInternalServerError, err.Error())
 			return
 		}
+		defer gr.Close()
 		in = bufio.NewReader(gr)
 	} else {
 		in = ctx.Request.Body
 	}
 
-	// Peek "db" from the JSON body ahead of connecting, since USE <db> must run
-	// right after the connection is established. CSV/NDJSON bodies have no such
-	// struct, so the "db" query parameter is their only way to select a database.
-	wr := WriteRequest{}
+	var jsonDecoder *jsonWriteDecoder
 	if format == "json" {
-		bs, err := io.ReadAll(in)
+		jsonDecoder, err = newJSONWriteDecoder(in)
 		if err != nil {
 			errRsp(http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := json.NewDecoder(bytes.NewBuffer(bs)).Decode(&wr); err != nil {
-			errRsp(http.StatusBadRequest, err.Error())
-			return
-		}
-		in = bytes.NewBuffer(bs)
 	}
 	// A "db.user.table"/"user.table" qualifier embedded in the URL path always
 	// takes precedence over the "db" query/body parameter, matching the append
@@ -112,7 +104,10 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 	pathDB, pathUser, pathTable := splitWriteTableName(tableName)
 	db := pathDB
 	if db == "" {
-		db = strString(ctx.Query("db"), wr.DB)
+		db = ctx.Query("db")
+		if db == "" && jsonDecoder != nil {
+			db = jsonDecoder.db
+		}
 	}
 	if db != "" {
 		if err := validateDatabaseName(db); err != nil {
@@ -180,6 +175,7 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 	var appender spi.Appender
 	var recNo int
 	var insertQuery string
+	var jsonTypes []api.DataType
 
 	if method == "append" {
 		// A "user.table" qualifier embedded in the path takes precedence over the
@@ -202,6 +198,14 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 			colTypes = colTypes[1:]
 		}
 
+		if jsonDecoder != nil {
+			jsonTypes, err = jsonWriteColumnTypes(jsonDecoder.columns, appender.Columns(), tableName)
+			if err != nil {
+				errRsp(http.StatusBadRequest, err.Error())
+				return
+			}
+			appender = appender.WithInputColumns(jsonDecoder.columns...)
+		}
 		codecOpts = append(codecOpts,
 			opts.InputStream(in),
 			opts.Columns(colNames...),
@@ -210,24 +214,17 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 	} else { // insert
 		var columnNames []string
 		var columnTypes []api.DataType
-		if wr.Data != nil && len(wr.Data.Columns) > 0 {
-			columnNames = wr.Data.Columns
-			columnTypes = make([]api.DataType, 0, len(columnNames))
+		if jsonDecoder != nil {
+			columnNames = jsonDecoder.columns
+			columnTypes, err = jsonWriteColumnTypes(columnNames, desc.Columns, tableName)
+			if err != nil {
+				errRsp(http.StatusBadRequest, err.Error())
+				return
+			}
+			jsonTypes = columnTypes
 			_hold := make([]string, 0, len(columnNames))
-			for _, colName := range columnNames {
+			for range columnNames {
 				_hold = append(_hold, "?")
-				_type := api.ColumnTypeUnknown
-				for _, d := range desc.Columns {
-					if d.Name == strings.ToUpper(colName) {
-						_type = d.Type
-						break
-					}
-				}
-				if _type == api.ColumnTypeUnknown {
-					errRsp(http.StatusBadRequest, fmt.Sprintf("column %q not found in the table %q", colName, tableName))
-					return
-				}
-				columnTypes = append(columnTypes, _type.DataType())
 			}
 			valueHolder := strings.Join(_hold, ",")
 			insertQuery = fmt.Sprintf("INSERT INTO %s(%s) VALUES(%s)", tableName, strings.Join(columnNames, ","), valueHolder)
@@ -250,7 +247,18 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 		)
 	}
 
-	decoder := codec.NewDecoder(format, codecOpts...)
+	var decoder interface {
+		NextRow() ([]any, []string, error)
+	}
+	if jsonDecoder != nil {
+		jsonDecoder.columnTypes = jsonTypes
+		jsonDecoder.tableName = tableName
+		jsonDecoder.timeformat = timeformat
+		jsonDecoder.timeLocation = timeLocation
+		decoder = jsonDecoder
+	} else {
+		decoder = codec.NewDecoder(format, codecOpts...)
+	}
 
 	if decoder == nil {
 		errRsp(http.StatusInternalServerError, "codec not found")

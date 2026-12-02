@@ -10,13 +10,57 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/machbase/neo-server/v8/jsh/engine"
 	"github.com/machbase/neo-server/v8/mods/tql"
 	"github.com/stretchr/testify/require"
 )
+
+func TestWorkspaceFileSystemSetStream(t *testing.T) {
+	root, nested := t.TempDir(), t.TempDir()
+	files, err := NewWorkspaceFileSystem([]string{"/=" + root, "/data=" + nested})
+	require.NoError(t, err)
+	target := filepath.Join(nested, "target.txt")
+	require.NoError(t, os.WriteFile(target, []byte("old"), 0600))
+
+	require.NoError(t, files.SetStream("/data/target.txt", strings.NewReader("new content")))
+	content, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "new content", string(content))
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(target)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0600), info.Mode().Perm())
+	}
+
+	t.Run("symlink", func(t *testing.T) {
+		link := filepath.Join(nested, "link.txt")
+		if err := os.Symlink("target.txt", link); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			require.NoError(t, err)
+		}
+		require.NoError(t, files.SetStream("/data/link.txt", strings.NewReader("via symlink")))
+		content, err := os.ReadFile(target)
+		require.NoError(t, err)
+		require.Equal(t, "via symlink", string(content))
+		info, err := os.Lstat(link)
+		require.NoError(t, err)
+		require.NotZero(t, info.Mode()&os.ModeSymlink)
+	})
+
+	require.NoError(t, files.SetStream("/data/target.txt", strings.NewReader("")))
+	content, err = os.ReadFile(target)
+	require.NoError(t, err)
+	require.Empty(t, content)
+	require.NoError(t, os.Mkdir(filepath.Join(nested, "dir.txt"), 0755))
+	require.ErrorContains(t, files.SetStream("/data/dir.txt", strings.NewReader("x")), "is directory")
+}
 
 func TestWorkspaceTQLFileSystemIntegration(t *testing.T) {
 	for _, rootless := range []bool{false, true} {

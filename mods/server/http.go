@@ -2372,14 +2372,7 @@ func (svr *httpd) handleFiles(ctx *gin.Context) {
 		}
 	case http.MethodPost:
 		if isFsFile(path) {
-			content, err := io.ReadAll(ctx.Request.Body)
-			if err != nil {
-				rsp.Reason = err.Error()
-				rsp.Elapse = time.Since(tick).String()
-				ctx.JSON(http.StatusInternalServerError, rsp)
-				return
-			}
-			err = svr.serverFs.Set(path, content)
+			err := svr.serverFs.SetStream(path, ctx.Request.Body)
 			if err == nil {
 				rsp.Success, rsp.Reason = true, "success"
 				rsp.Elapse = time.Since(tick).String()
