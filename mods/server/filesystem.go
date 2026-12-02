@@ -353,3 +353,23 @@ func (service *WorkspaceFileSystem) Set(path string, content []byte) error {
 	}
 	return service.fs.WriteFile(WorkPath(path), content)
 }
+
+func (service *WorkspaceFileSystem) SetStream(path string, content io.Reader) error {
+	if _, err := service.FindRealPath(path); err != nil {
+		return err
+	}
+	stat, err := service.fs.Stat(WorkPath(path))
+	if err == nil && stat.IsDir() {
+		return fmt.Errorf("unable to write, %s is directory", path)
+	}
+	fd, err := service.fs.OpenFD(WorkPath(path), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	writer, err := service.fs.HostWriterFD(fd)
+	if err != nil {
+		return errors.Join(err, service.fs.CloseFD(fd))
+	}
+	_, copyErr := io.Copy(writer, content)
+	return errors.Join(copyErr, service.fs.CloseFD(fd))
+}

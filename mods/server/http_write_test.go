@@ -16,15 +16,321 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/machbase/neo-client/v2/api"
 	"github.com/machbase/neo-server/v8/mods/logging"
 	"github.com/machbase/neo-server/v8/spi"
+	"github.com/machbase/neo-server/v8/spi/machsvr"
 	"github.com/stretchr/testify/require"
 )
+
+func TestJSONWriteDecoder(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		rows        int
+		headerError string
+		rowError    string
+	}{
+		{name: "valid", body: `{"db":"FACTORY","extra":{"nested":[1,true]},"data":{"columns":["VALUE"],"rows":[[1],[2]]}}`, rows: 2},
+		{name: "case insensitive fields", body: `{"DB":"FACTORY","DATA":{"COLUMNS":["VALUE"],"ROWS":[[1]]}}`, rows: 1},
+		{name: "empty rows", body: `{"data":{"columns":["VALUE"],"rows":[]}}`},
+		{name: "missing columns", body: `{"data":{"rows":[[1]]}}`, headerError: "columns"},
+		{name: "columns after rows", body: `{"data":{"rows":[[1]],"columns":["VALUE"]}}`, headerError: "columns"},
+		{name: "empty columns", body: `{"data":{"columns":[],"rows":[]}}`, headerError: "non-empty"},
+		{name: "duplicate columns field", body: `{"data":{"columns":["VALUE"],"columns":["VALUE"],"rows":[]}}`, headerError: "duplicate"},
+		{name: "duplicate db", body: `{"db":"A","db":"B","data":{"columns":["VALUE"],"rows":[]}}`, headerError: "duplicate"},
+		{name: "missing rows", body: `{"data":{"columns":["VALUE"]}}`, headerError: "rows"},
+		{name: "truncated header", body: `{"data":{"columns":["VALUE"]`, headerError: "EOF"},
+		{name: "truncated root", body: `{"db":"FACTORY"`, headerError: "EOF"},
+		{name: "invalid data", body: `{"data":[]}`, headerError: "delimiter"},
+		{name: "invalid db", body: `{"db":123,"data":{"columns":["VALUE"],"rows":[]}}`, headerError: "unmarshal"},
+		{name: "rows not an array", body: `{"data":{"columns":["VALUE"],"rows":{}}}`, headerError: "delimiter"},
+		{name: "field after rows", body: `{"data":{"columns":["VALUE"],"rows":[[1]],"columns":["VALUE"]}}`, rows: 1, rowError: "last field"},
+		{name: "db after data", body: `{"data":{"columns":["VALUE"],"rows":[[1]]},"db":"OTHER"}`, rows: 1, rowError: "last top-level"},
+		{name: "truncated data", body: `{"data":{"columns":["VALUE"],"rows":[[1]]`, rows: 1, rowError: "EOF"},
+		{name: "truncated row", body: `{"data":{"columns":["VALUE"],"rows":[[1`, rowError: "EOF"},
+		{name: "extra JSON", body: `{"data":{"columns":["VALUE"],"rows":[]}} {}`, rowError: "unexpected content"},
+		{name: "wrong column count", body: `{"data":{"columns":["VALUE"],"rows":[[1,2]]}}`, rowError: "number of columns"},
+		{name: "wrong column type", body: `{"data":{"columns":["VALUE"],"rows":[["text"]]}}`, rowError: "not a"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dec, err := newJSONWriteDecoder(strings.NewReader(tt.body))
+			if tt.headerError != "" {
+				require.ErrorContains(t, err, tt.headerError)
+				return
+			}
+			require.NoError(t, err)
+			dec.columnTypes = []api.DataType{api.DataTypeInt32}
+			dec.tableName = "T"
+			for i := 0; i < tt.rows; i++ {
+				row, _, err := dec.NextRow()
+				require.NoError(t, err)
+				require.EqualValues(t, i+1, row[0])
+			}
+			_, _, err = dec.NextRow()
+			if tt.rowError != "" {
+				require.ErrorContains(t, err, tt.rowError)
+			} else {
+				require.ErrorIs(t, err, io.EOF)
+			}
+		})
+	}
+}
+
+func TestJSONWriteDecoderGzipChecksum(t *testing.T) {
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	_, err := io.WriteString(writer, `{"data":{"columns":["VALUE"],"rows":[[1]]}}`)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	data := compressed.Bytes()
+	data[len(data)-8] ^= 0xff
+	reader, err := gzip.NewReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer reader.Close()
+	dec, err := newJSONWriteDecoder(reader)
+	require.NoError(t, err)
+	dec.columnTypes = []api.DataType{api.DataTypeInt32}
+	_, _, err = dec.NextRow()
+	require.NoError(t, err)
+	_, _, err = dec.NextRow()
+	require.ErrorIs(t, err, gzip.ErrChecksum)
+}
+
+func TestJSONWriteDecoderNestedMetadata(t *testing.T) {
+	body := `{"extra":` + strings.Repeat("[", 20000) + "0" + strings.Repeat("]", 20000) +
+		`,"data":{"columns":["VALUE"],"rows":[]}}`
+	dec, err := newJSONWriteDecoder(strings.NewReader(body))
+	require.NoError(t, err)
+	_, _, err = dec.NextRow()
+	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestJSONWriteDecoderLargeStream(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(writer, `{"data":{"columns":["VALUE"],"rows":[`)
+		chunk := strings.Repeat("[1],", 1000)
+		for i := 0; err == nil && i < 100; i++ {
+			_, err = io.WriteString(writer, chunk)
+		}
+		if err == nil {
+			_, err = io.WriteString(writer, `[1]]}}`)
+		}
+		done <- err
+		writer.CloseWithError(err)
+	}()
+	dec, err := newJSONWriteDecoder(reader)
+	require.NoError(t, err)
+	dec.columnTypes = []api.DataType{api.DataTypeInt32}
+	for i := 0; i < 100001; i++ {
+		row, _, err := dec.NextRow()
+		require.NoError(t, err)
+		require.EqualValues(t, 1, row[0])
+	}
+	_, _, err = dec.NextRow()
+	require.ErrorIs(t, err, io.EOF)
+	require.NoError(t, <-done)
+}
+
+func TestJSONWriteStreamingRealDatabase(t *testing.T) {
+	if os.Getenv("NEO_JSON_WRITE_STREAM_TEST") != "1" {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestJSONWriteStreamingRealDatabase$", "-test.v")
+		cmd.Env = append(os.Environ(), "GO_WANT_DO_RESTORE_HELPER=1", "NEO_JSON_WRITE_STREAM_TEST=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+
+	_, file, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	dir, err := os.MkdirTemp(filepath.Join(filepath.Dir(file), "../../tmp"), "json-write-stream-")
+	require.NoError(t, err)
+	defer os.RemoveAll(dir)
+	testServer := &machsvr.TestServer{}
+	testServer.StartServer(filepath.Join(dir, "database"))
+	defer testServer.StopServer()
+	defer spi.CleanUp()
+	spi.StartAppendWorkers()
+	defer spi.StopAppendWorkers()
+	db, err := spi.DefaultPool()
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), "CREATE LOG TABLE JSON_STREAM_TEST (A INTEGER, B INTEGER)")
+	require.NoError(t, err)
+
+	svr := &httpd{log: logging.GetLog("test-json-write-stream")}
+	router := gin.New()
+	router.POST("/write/:table", svr.handleWrite)
+	ts := httptest.NewServer(router)
+	defer ts.Close()
+
+	count := func(a, b int) int {
+		t.Helper()
+		var n int
+		err := db.QueryRowContext(t.Context(), fmt.Sprintf("SELECT COUNT(*) FROM JSON_STREAM_TEST WHERE A = %d AND B = %d", a, b)).Scan(&n)
+		require.NoError(t, err)
+		return n
+	}
+	waitForRow := func(a, b int) {
+		t.Helper()
+		require.Eventually(t, func() bool { return count(a, b) == 1 }, 5*time.Second, 25*time.Millisecond)
+	}
+
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	type result struct {
+		status int
+		body   string
+		err    error
+	}
+	results := make(chan result, 1)
+	go func() {
+		rsp, err := http.Post(ts.URL+"/write/JSON_STREAM_TEST", "application/json", reader)
+		if err != nil {
+			results <- result{err: err}
+			return
+		}
+		defer rsp.Body.Close()
+		body, err := io.ReadAll(rsp.Body)
+		results <- result{status: rsp.StatusCode, body: string(body), err: err}
+	}()
+	_, err = io.WriteString(writer, `{"data":{"columns":["B","A"],"rows":[[9,7]`)
+	require.NoError(t, err)
+	waitForRow(7, 9)
+	_, err = io.WriteString(writer, `,[10,8]]}}`)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	res := <-results
+	require.NoError(t, res.err)
+	require.Equal(t, http.StatusOK, res.status, res.body)
+	require.Contains(t, res.body, "2 record(s)")
+	waitForRow(8, 10)
+
+	gzipReader, gzipPipe := io.Pipe()
+	defer gzipPipe.Close()
+	gzipResults := make(chan result, 1)
+	go func() {
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/write/JSON_STREAM_TEST", gzipReader)
+		if err != nil {
+			gzipResults <- result{err: err}
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Encoding", "gzip")
+		rsp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			gzipResults <- result{err: err}
+			return
+		}
+		defer rsp.Body.Close()
+		body, err := io.ReadAll(rsp.Body)
+		gzipResults <- result{status: rsp.StatusCode, body: string(body), err: err}
+	}()
+	gzipWriter := gzip.NewWriter(gzipPipe)
+	_, err = io.WriteString(gzipWriter, `{"data":{"columns":["A","B"],"rows":[[21,22]`)
+	require.NoError(t, err)
+	require.NoError(t, gzipWriter.Flush())
+	waitForRow(21, 22)
+	_, err = io.WriteString(gzipWriter, `]}}`)
+	require.NoError(t, err)
+	require.NoError(t, gzipWriter.Close())
+	require.NoError(t, gzipPipe.Close())
+	res = <-gzipResults
+	require.NoError(t, res.err)
+	require.Equal(t, http.StatusOK, res.status, res.body)
+
+	var corrupt bytes.Buffer
+	compressor := gzip.NewWriter(&corrupt)
+	_, err = io.WriteString(compressor, `{"data":{"columns":["A","B"],"rows":[[23,24]]}}`)
+	require.NoError(t, err)
+	require.NoError(t, compressor.Close())
+	corrupt.Bytes()[corrupt.Len()-8] ^= 0xff
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/write/JSON_STREAM_TEST", &corrupt)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	rsp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	errorBody, err := io.ReadAll(rsp.Body)
+	require.NoError(t, err)
+	require.NoError(t, rsp.Body.Close())
+	require.Equal(t, http.StatusBadRequest, rsp.StatusCode, string(errorBody))
+	require.Contains(t, string(errorBody), "checksum")
+	waitForRow(23, 24)
+
+	post := func(query, body string) (int, string) {
+		t.Helper()
+		rsp, err := http.Post(ts.URL+"/write/JSON_STREAM_TEST"+query, "application/json", strings.NewReader(body))
+		require.NoError(t, err)
+		defer rsp.Body.Close()
+		data, err := io.ReadAll(rsp.Body)
+		require.NoError(t, err)
+		return rsp.StatusCode, string(data)
+	}
+	status, body := post("", `{"data":{"columns":["A","B"],"rows":[[30,40]]},"db":"OTHER"}`)
+	require.Equal(t, http.StatusBadRequest, status, body)
+	require.Contains(t, body, "last top-level")
+	waitForRow(30, 40)
+
+	status, body = post("", `{"data":{"rows":[[50,60]],"columns":["A","B"]}}`)
+	require.Equal(t, http.StatusBadRequest, status, body)
+	require.Equal(t, 0, count(50, 60))
+
+	status, body = post("", `{"db":"invalid db","data":{"columns":["A","B"],"rows":[[51,61]]}}`)
+	require.Equal(t, http.StatusBadRequest, status, body)
+	require.Equal(t, 0, count(51, 61))
+
+	status, body = post("?db=MACHBASEDB", `{"db":"invalid db","data":{"columns":["A","B"],"rows":[[52,62]]}}`)
+	require.Equal(t, http.StatusOK, status, body)
+	waitForRow(52, 62)
+
+	status, body = post("", `{"db":"MACHBASEDB","data":{"columns":["A","B"],"rows":[[53,63]]}}`)
+	require.Equal(t, http.StatusOK, status, body)
+	waitForRow(53, 63)
+
+	status, body = post("?method=append", `{"data":{"columns":["A","missing"],"rows":[[1,2]]}}`)
+	require.Equal(t, http.StatusBadRequest, status, body)
+	require.Contains(t, body, "not found")
+
+	status, body = post("?method=append", `{"data":{"columns":["A","a"],"rows":[[1,2]]}}`)
+	require.Equal(t, http.StatusBadRequest, status, body)
+	require.Contains(t, body, "duplicate column")
+
+	status, body = post("?method=append", `{"data":{"columns":["B","A"],"rows":[[91,71]]}}`)
+	require.Equal(t, http.StatusOK, status, body)
+	spi.FlushAppendWorkers("", "", "JSON_STREAM_TEST")
+	waitForRow(71, 91)
+
+	for _, tt := range []struct {
+		contentType string
+		body        string
+		a, b        int
+	}{
+		{contentType: "text/csv", body: "101,102\n", a: 101, b: 102},
+		{contentType: "application/x-ndjson", body: `{"A":103,"B":104}`, a: 103, b: 104},
+	} {
+		rsp, err := http.Post(ts.URL+"/write/JSON_STREAM_TEST", tt.contentType, strings.NewReader(tt.body))
+		require.NoError(t, err)
+		data, err := io.ReadAll(rsp.Body)
+		require.NoError(t, err)
+		require.NoError(t, rsp.Body.Close())
+		require.Equal(t, http.StatusOK, rsp.StatusCode, string(data))
+		waitForRow(tt.a, tt.b)
+	}
+}
 
 type cancelWriteConnector struct {
 	started chan struct{}

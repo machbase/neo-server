@@ -32,6 +32,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -2500,6 +2501,122 @@ func TestHandleFiles(t *testing.T) {
 		require.Equal(t, http.StatusOK, writer.Code)
 		require.Contains(t, writer.Body.String(), `"success":true`)
 	})
+}
+
+func TestHandleFilesStreaming(t *testing.T) {
+	svr := newTestHTTPServer(t)
+	router := gin.New()
+	router.POST("/web/api/files/*path", svr.handleFiles)
+	router.POST("/db/files/*path", svr.handleFiles)
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	for _, endpoint := range []string{"/web/api/files", "/db/files"} {
+		t.Run(endpoint, func(t *testing.T) {
+			path := "/stream.txt"
+			require.NoError(t, svr.serverFs.Set(path, []byte("old content")))
+			reader, writer := io.Pipe()
+			defer writer.Close()
+			type response struct {
+				status int
+				body   string
+				err    error
+			}
+			done := make(chan response, 1)
+			go func() {
+				rsp, err := http.Post(server.URL+endpoint+path, "text/plain", reader)
+				if err != nil {
+					done <- response{err: err}
+					return
+				}
+				defer rsp.Body.Close()
+				body, err := io.ReadAll(rsp.Body)
+				done <- response{status: rsp.StatusCode, body: string(body), err: err}
+			}()
+			_, err := io.WriteString(writer, "first")
+			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				file, err := svr.serverFs.OpenFile(path)
+				if err != nil {
+					return false
+				}
+				defer file.Close()
+				data, err := io.ReadAll(file)
+				return err == nil && string(data) == "first"
+			}, 3*time.Second, 10*time.Millisecond)
+			_, err = io.WriteString(writer, " second")
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+			rsp := <-done
+			require.NoError(t, rsp.err)
+			require.Equal(t, http.StatusOK, rsp.status, rsp.body)
+			file, err := svr.serverFs.OpenFile(path)
+			require.NoError(t, err)
+			defer file.Close()
+			data, err := io.ReadAll(file)
+			require.NoError(t, err)
+			require.Equal(t, "first second", string(data))
+		})
+	}
+}
+
+func TestHandleFilesStreamingReadFailure(t *testing.T) {
+	svr := newTestHTTPServer(t)
+	require.NoError(t, svr.serverFs.Set("/failure.txt", []byte("old content")))
+	writer := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(writer)
+	body := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(errors.New("stream interrupted")))
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/web/api/files/failure.txt", body)
+	ctx.Params = gin.Params{{Key: "path", Value: "/failure.txt"}}
+	svr.handleFiles(ctx)
+
+	require.Equal(t, http.StatusInternalServerError, writer.Code)
+	require.Contains(t, writer.Body.String(), "stream interrupted")
+	file, err := svr.serverFs.OpenFile("/failure.txt")
+	require.NoError(t, err)
+	defer file.Close()
+	data, err := io.ReadAll(file)
+	require.NoError(t, err)
+	require.Equal(t, "partial", string(data))
+}
+
+func TestHandleFilesStreamingClientCancellation(t *testing.T) {
+	svr := newTestHTTPServer(t)
+	require.NoError(t, svr.serverFs.Set("/cancel.txt", []byte("old content")))
+	handled := make(chan struct{})
+	router := gin.New()
+	router.POST("/web/api/files/*path", func(ctx *gin.Context) {
+		defer close(handled)
+		svr.handleFiles(ctx)
+	})
+	server := httptest.NewServer(router)
+	defer server.Close()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = io.WriteString(conn, "POST /web/api/files/cancel.txt HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n7\r\npartial\r\n")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		file, err := svr.serverFs.OpenFile("/cancel.txt")
+		if err != nil {
+			return false
+		}
+		defer file.Close()
+		data, err := io.ReadAll(file)
+		return err == nil && string(data) == "partial"
+	}, 3*time.Second, 10*time.Millisecond)
+	require.NoError(t, conn.Close())
+	select {
+	case <-handled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("file handler did not stop")
+	}
+	file, err := svr.serverFs.OpenFile("/cancel.txt")
+	require.NoError(t, err)
+	defer file.Close()
+	data, err := io.ReadAll(file)
+	require.NoError(t, err)
+	require.Equal(t, "partial", string(data))
 }
 
 // The file API serves editor content, so conditional requests must not hide
