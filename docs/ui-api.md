@@ -36,6 +36,24 @@ Cancellation does not roll back rows already inserted or queued for append;
 queued append rows can still be written by the shared worker. Accepted
 background backups continue independently of the HTTP request.
 
+## HTTP connection timeouts
+
+`--http-read-header-timeout` defaults to `10s` and limits the total time to
+read request headers; receiving individual bytes does not reset this limit.
+`--http-idle-timeout` defaults to `2m` and limits waiting for the
+next request on an HTTP keep-alive connection. Set either to `0` to disable
+that timeout. Negative or invalid values prevent startup. Duration values use
+integer `ms`, `s`, `m`, or `h` units; unitless integers are nanoseconds.
+
+These defaults also apply when the fields are omitted from a custom server
+configuration. A custom configuration must reference the flags explicitly
+to accept command-line overrides. These settings are distinct from the
+`--http-keepalive` TCP socket option. They do not limit request bodies,
+active responses, SSE streams, or upgraded WebSockets. A slow request body
+can still retain resources, including a database connection. Reverse proxies
+may enforce separate limits, and existing clients may need to reconnect when
+an idle HTTP connection closes.
+
 ## HTTP server shutdown
 
 Shutdown stops accepting new requests, closes upgraded connections (including

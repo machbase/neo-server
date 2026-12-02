@@ -48,12 +48,17 @@ import (
 // Factory
 func NewHttp(options ...HttpOption) (*httpd, error) {
 	s := &httpd{
-		log:      logging.GetLog("httpd"),
-		jwtCache: NewJwtCache(),
-		pathMap:  map[string]string{},
+		log:               logging.GetLog("httpd"),
+		jwtCache:          NewJwtCache(),
+		pathMap:           map[string]string{},
+		readHeaderTimeout: defaultHTTPReadHeaderTimeout,
+		idleTimeout:       defaultHTTPIdleTimeout,
 	}
 	for _, opt := range options {
 		opt(s)
+	}
+	if s.readHeaderTimeout < 0 || s.idleTimeout < 0 {
+		return nil, errors.New("HTTP timeouts must not be negative")
 	}
 	return s, nil
 }
@@ -89,6 +94,8 @@ type httpd struct {
 	writeBufSize           int
 	linger                 int
 	keepAlive              int
+	readHeaderTimeout      time.Duration
+	idleTimeout            time.Duration
 	experimentModeProvider func() bool
 	uiContentFs            http.FileSystem
 
@@ -186,6 +193,18 @@ func WithHttpDebugMode(isDebug bool, filterLatency string) HttpOption {
 func WithHttpKeepAlive(keepAlive int) HttpOption {
 	return func(s *httpd) {
 		s.keepAlive = keepAlive
+	}
+}
+
+func WithHttpReadHeaderTimeout(timeout time.Duration) HttpOption {
+	return func(s *httpd) {
+		s.readHeaderTimeout = timeout
+	}
+}
+
+func WithHttpIdleTimeout(timeout time.Duration) HttpOption {
+	return func(s *httpd) {
+		s.idleTimeout = timeout
 	}
 }
 
@@ -339,9 +358,11 @@ func (svr *httpd) Start() error {
 		return context.WithValue(ctx, httpShutdownContextKey{}, connections.ctx)
 	}
 	httpServer := &http.Server{
-		ConnContext: connContext,
-		ConnState:   connections.connState,
-		Handler:     connections.handler(svr.Router()),
+		ConnContext:       connContext,
+		ConnState:         connections.connState,
+		Handler:           connections.handler(svr.Router()),
+		ReadHeaderTimeout: svr.readHeaderTimeout,
+		IdleTimeout:       svr.idleTimeout,
 	}
 	svr.httpServer = httpServer
 	svr.listeners = listeners

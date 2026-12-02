@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -5484,6 +5485,295 @@ func lifecycleTestMetrics(t *testing.T) {
 		previous := spi.SetCollector(metric.NewCollector())
 		t.Cleanup(func() { spi.SetCollector(previous) })
 	}
+}
+
+func requireHTTPTimeoutReadClosed(t *testing.T, err error) {
+	t.Helper()
+	const windowsConnectionReset = syscall.Errno(10054)
+	if err != nil && !errors.Is(err, io.EOF) &&
+		!(runtime.GOOS == "windows" && errors.Is(err, windowsConnectionReset)) {
+		require.ErrorIs(t, err, syscall.ECONNRESET)
+	}
+}
+
+func TestHTTPTimeoutConnections(t *testing.T) {
+	lifecycleTestMetrics(t)
+	previousToken := spi.PrometheusBearerToken()
+	t.Cleanup(func() { spi.SetPrometheusBearerToken(previousToken) })
+	const timeout = 150 * time.Millisecond
+	handler := func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}
+	svr, err := NewHttp(
+		WithHttpListenAddress("tcp://127.0.0.1:0"),
+		WithHttpReadHeaderTimeout(timeout),
+		WithHttpIdleTimeout(timeout),
+		WithHttpMqttWsHandlerFunc(handler),
+	)
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	addr := strings.TrimPrefix(svr.AdvertiseAddress(), "http://")
+
+	dial := func(t *testing.T) net.Conn {
+		t.Helper()
+		conn, err := net.Dial("tcp", addr)
+		require.NoError(t, err)
+		t.Cleanup(func() { conn.Close() })
+		require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+		return conn
+	}
+	readResponse := func(t *testing.T, conn net.Conn, reader *bufio.Reader) {
+		t.Helper()
+		_, err := io.WriteString(conn, "GET /web/api/mqtt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		require.NoError(t, err)
+		rsp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodGet})
+		require.NoError(t, err)
+		require.Equal(t, http.StatusNoContent, rsp.StatusCode)
+		require.NoError(t, rsp.Body.Close())
+	}
+	assertClosed := func(t *testing.T, conn net.Conn) {
+		t.Helper()
+		_, err := io.ReadAll(conn)
+		requireHTTPTimeoutReadClosed(t, err)
+	}
+
+	t.Run("incomplete first header", func(t *testing.T) {
+		conn := dial(t)
+		_, err := io.WriteString(conn, "GET /web/api/mqtt HTTP/1.1\r\nHost:")
+		require.NoError(t, err)
+		assertClosed(t, conn)
+	})
+	t.Run("idle keep-alive", func(t *testing.T) {
+		conn := dial(t)
+		reader := bufio.NewReader(conn)
+		readResponse(t, conn, reader)
+		readResponse(t, conn, reader)
+		_, err := reader.ReadByte()
+		require.Error(t, err)
+		requireHTTPTimeoutReadClosed(t, err)
+	})
+	t.Run("incomplete subsequent header", func(t *testing.T) {
+		conn := dial(t)
+		reader := bufio.NewReader(conn)
+		readResponse(t, conn, reader)
+		_, err := io.WriteString(conn, "GET /web/api/mqtt HTTP/1.1\r\nHost:")
+		require.NoError(t, err)
+		_, err = io.ReadAll(reader)
+		requireHTTPTimeoutReadClosed(t, err)
+	})
+	t.Run("zero disables deadlines", func(t *testing.T) {
+		disabled, err := NewHttp(
+			WithHttpListenAddress("tcp://127.0.0.1:0"),
+			WithHttpReadHeaderTimeout(0), WithHttpIdleTimeout(0),
+			WithHttpMqttWsHandlerFunc(handler),
+		)
+		require.NoError(t, err)
+		require.NoError(t, disabled.Start())
+		t.Cleanup(disabled.Stop)
+		conn, err := net.Dial("tcp", strings.TrimPrefix(disabled.AdvertiseAddress(), "http://"))
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = io.WriteString(conn, "GET /web/api/mqtt HTTP/1.1\r\nHost:")
+		require.NoError(t, err)
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*timeout)))
+		_, err = conn.Read(make([]byte, 1))
+		var netErr net.Error
+		require.ErrorAs(t, err, &netErr)
+		require.True(t, netErr.Timeout())
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+		_, err = io.WriteString(conn, " localhost\r\n\r\n")
+		require.NoError(t, err)
+		reader := bufio.NewReader(conn)
+		rsp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodGet})
+		require.NoError(t, err)
+		require.Equal(t, http.StatusNoContent, rsp.StatusCode)
+		require.NoError(t, rsp.Body.Close())
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*timeout)))
+		_, err = reader.ReadByte()
+		require.ErrorAs(t, err, &netErr)
+		require.True(t, netErr.Timeout())
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+		readResponse(t, conn, reader)
+	})
+}
+
+func TestHTTPTimeoutActiveStreams(t *testing.T) {
+	lifecycleTestMetrics(t)
+	previousToken := spi.PrometheusBearerToken()
+	t.Cleanup(func() { spi.SetPrometheusBearerToken(previousToken) })
+	const timeout = 150 * time.Millisecond
+	uploadStarted := make(chan struct{})
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("kind") {
+		case "upload":
+			first := make([]byte, 1)
+			if _, err := io.ReadFull(r.Body, first); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			close(uploadStarted)
+			rest, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Write(append(first, rest...))
+		case "sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: first\n\n")
+			w.(http.Flusher).Flush()
+			time.Sleep(3 * timeout)
+			io.WriteString(w, "data: second\n\n")
+			w.(http.Flusher).Flush()
+		case "websocket":
+			conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			kind, data, err := conn.ReadMessage()
+			if err == nil {
+				conn.WriteMessage(kind, data)
+			}
+		}
+	}
+	svr, err := NewHttp(
+		WithHttpListenAddress("tcp://127.0.0.1:0"),
+		WithHttpReadHeaderTimeout(timeout),
+		WithHttpIdleTimeout(timeout),
+		WithHttpMqttWsHandlerFunc(handler),
+	)
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	base := svr.AdvertiseAddress() + "/web/api/mqtt?kind="
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	t.Run("slow request body", func(t *testing.T) {
+		reader, writer := io.Pipe()
+		defer reader.Close()
+		defer writer.Close()
+		req, err := http.NewRequest(http.MethodGet, base+"upload", reader)
+		require.NoError(t, err)
+		result := make(chan struct {
+			body string
+			err  error
+		}, 1)
+		go func() {
+			rsp, err := client.Do(req)
+			if err != nil {
+				result <- struct {
+					body string
+					err  error
+				}{"", err}
+				return
+			}
+			body, err := io.ReadAll(rsp.Body)
+			rsp.Body.Close()
+			result <- struct {
+				body string
+				err  error
+			}{string(body), err}
+		}()
+		_, err = writer.Write([]byte("a"))
+		require.NoError(t, err)
+		select {
+		case <-uploadStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("upload did not start")
+		}
+		time.Sleep(3 * timeout)
+		largeBody := bytes.Repeat([]byte("b"), 1<<20)
+		_, err = writer.Write(largeBody)
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		select {
+		case got := <-result:
+			require.NoError(t, got.err)
+			require.Equal(t, "a"+string(largeBody), got.body)
+		case <-time.After(2 * time.Second):
+			t.Fatal("upload did not complete")
+		}
+	})
+	t.Run("SSE", func(t *testing.T) {
+		rsp, err := client.Get(base + "sse")
+		require.NoError(t, err)
+		defer rsp.Body.Close()
+		body, err := io.ReadAll(rsp.Body)
+		require.NoError(t, err)
+		require.Equal(t, "data: first\n\ndata: second\n\n", string(body))
+	})
+	t.Run("WebSocket", func(t *testing.T) {
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(base+"websocket", "http"), nil)
+		require.NoError(t, err)
+		defer conn.Close()
+		time.Sleep(3 * timeout)
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("hello")))
+		_, data, err := conn.ReadMessage()
+		require.NoError(t, err)
+		require.Equal(t, "hello", string(data))
+	})
+}
+
+func TestHTTPTimeoutConfiguredStartup(t *testing.T) {
+	if os.Getenv("NEO_HTTP_TIMEOUT_START_TEST") != "1" {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHTTPTimeoutConfiguredStartup$")
+		cmd.Env = append(os.Environ(), "GO_WANT_DO_RESTORE_HELPER=1", "NEO_HTTP_TIMEOUT_START_TEST=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+	lifecycleTestMetrics(t)
+	tql.Init()
+	t.Cleanup(tql.Deinit)
+	previousToken := spi.PrometheusBearerToken()
+	t.Cleanup(func() { spi.SetPrometheusBearerToken(previousToken) })
+	args := []string{"neo", "serve", "--http-read-header-timeout=250ms", "--http-idle-timeout=1s"}
+	_, config, err := loadServerConfiguration(args, "edge", false, serverBootOptions{pname: "neo-test"}, nil)
+	require.NoError(t, err)
+	config.Http.Listeners = []string{"tcp://127.0.0.1:0"}
+	svr := &Server{Config: *config}
+	require.NoError(t, svr.startHttpServer())
+	t.Cleanup(svr.httpd.Stop)
+	require.Equal(t, 250*time.Millisecond, svr.httpd.httpServer.ReadHeaderTimeout)
+	require.Equal(t, time.Second, svr.httpd.httpServer.IdleTimeout)
+	require.Zero(t, svr.httpd.httpServer.ReadTimeout)
+	require.Zero(t, svr.httpd.httpServer.WriteTimeout)
+}
+
+func TestHTTPTimeoutUnixListener(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix sockets are not supported")
+	}
+	lifecycleTestMetrics(t)
+	previousToken := spi.PrometheusBearerToken()
+	t.Cleanup(func() { spi.SetPrometheusBearerToken(previousToken) })
+	dir, err := os.MkdirTemp("", "s")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.Remove(dir)) })
+	socket := filepath.Join(dir, "s")
+	svr, err := NewHttp(
+		WithHttpListenAddress("unix://"+socket),
+		WithHttpReadHeaderTimeout(150*time.Millisecond),
+		WithHttpMqttWsHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}),
+	)
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	conn, err := net.Dial("unix", socket)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+	_, err = io.WriteString(conn, "GET /web/api/mqtt HTTP/1.1\r\nHost:")
+	require.NoError(t, err)
+	_, err = io.ReadAll(conn)
+	requireHTTPTimeoutReadClosed(t, err)
 }
 
 func TestPrometheusConfiguredHTTPStartup(t *testing.T) {

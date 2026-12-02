@@ -116,6 +116,9 @@ func modelUserScopeFromContext(ctx context.Context) (model.UserScope, error) {
 }
 
 func NewServer(conf *Config) (*Server, error) {
+	if err := conf.Http.validateTimeouts(); err != nil {
+		return nil, err
+	}
 	if navelCord := os.Getenv(NAVEL_ENV); navelCord != "" {
 		if port, err := strconv.ParseInt(navelCord, 10, 64); err == nil {
 			conf.NavelCord = &NavelCordConfig{
@@ -1038,6 +1041,8 @@ func (s *Server) startHttpServer() error {
 		WithHttpWriteBufSize(s.Http.WriteBufSize),
 		WithHttpReadBufSize(s.Http.ReadBufSize),
 		WithHttpKeepAlive(s.Http.KeepAlive),
+		WithHttpReadHeaderTimeout(s.Http.ReadHeaderTimeout),
+		WithHttpIdleTimeout(s.Http.IdleTimeout),
 		WithHttpStatzAllow(s.Http.AllowStatz...),
 		WithHttpStatzToken(s.Http.StatzToken),
 		WithHttpQueryCypher(s.Http.QueryCypher),
