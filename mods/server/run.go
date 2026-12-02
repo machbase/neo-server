@@ -146,6 +146,9 @@ func loadServerConfiguration(
 			return nil, nil, fmt.Errorf("config %s: %w", serverModuleID, err)
 		}
 	}
+	if err := serverConfig.Http.validateTimeouts(); err != nil {
+		return nil, nil, fmt.Errorf("config %s: %w", serverModuleID, err)
+	}
 
 	var loggingConfig *logging.Config
 	if loggingDefinition != nil && !loggingDefinition.Disabled {

@@ -44,6 +44,8 @@ define VARS {
     HTTP_WRITEBUF_SIZE    = flag("--http-writebuf-size", 0) // 0 means default, bytes
     HTTP_LINGER           = flag("--http-linger", -1)       // -1 means disable so_linger, >= 0 means set so_linger
     HTTP_KEEPALIVE        = flag("--http-keepalive", 0)     // 0 means disable, > 0 means enable and set_keepalive_period in seconds
+    HTTP_READ_HEADER_TIMEOUT = flag("--http-read-header-timeout", "10s")
+    HTTP_IDLE_TIMEOUT        = flag("--http-idle-timeout", "2m")
     HTTP_ALLOW_STATZ      = flag("--http-allow-statz", "")  // allow statz for the given IP address
     HTTP_STATZ_TOKEN      = flag("--http-statz-token", "")  // Bearer token for statz
     HTTP_QUERY_CYPHER     = flag("--http-query-cypher", "") // format: "alg=AES key=1234567890abcdef pad=pkcs5"
@@ -127,6 +129,8 @@ module "machbase.com/neo-server" {
             ReadBufSize      = VARS_HTTP_READBUF_SIZE
             Linger           = VARS_HTTP_LINGER
             KeepAlive        = VARS_HTTP_KEEPALIVE
+            ReadHeaderTimeout = VARS_HTTP_READ_HEADER_TIMEOUT
+            IdleTimeout       = VARS_HTTP_IDLE_TIMEOUT
             AllowStatz       = ["${VARS_HTTP_ALLOW_STATZ}"]
             StatzToken       = VARS_HTTP_STATZ_TOKEN
             QueryCypher      = VARS_HTTP_QUERY_CYPHER

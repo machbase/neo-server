@@ -127,6 +127,64 @@ func TestLoadServerConfigurationUsesRunContext(t *testing.T) {
 	require.Contains(t, serverConfig.Http.Listeners, "tcp://127.0.0.1:9876")
 }
 
+func TestHTTPTimeoutConfiguration(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		header  time.Duration
+		idle    time.Duration
+		wantErr string
+	}{
+		{name: "defaults", header: 10 * time.Second, idle: 2 * time.Minute},
+		{name: "custom", args: []string{"--http-read-header-timeout=250ms", "--http-idle-timeout=3m"}, header: 250 * time.Millisecond, idle: 3 * time.Minute},
+		{name: "disabled", args: []string{"--http-read-header-timeout=0", "--http-idle-timeout=0"}},
+		{name: "header disabled", args: []string{"--http-read-header-timeout=0"}, idle: 2 * time.Minute},
+		{name: "idle disabled", args: []string{"--http-idle-timeout=0"}, header: 10 * time.Second},
+		{name: "invalid header", args: []string{"--http-read-header-timeout=invalid"}, wantErr: "ReadHeaderTimeout"},
+		{name: "invalid idle", args: []string{"--http-idle-timeout=invalid"}, wantErr: "IdleTimeout"},
+		{name: "negative header", args: []string{"--http-read-header-timeout=-1s"}, wantErr: "ReadHeaderTimeout"},
+		{name: "negative idle", args: []string{"--http-idle-timeout=-1s"}, wantErr: "IdleTimeout"},
+		{name: "overflow", args: []string{"--http-idle-timeout=9223372036854775807h"}, wantErr: "IdleTimeout"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := append([]string{"neo", "serve"}, tt.args...)
+			_, config, err := loadServerConfiguration(args, "edge", false, serverBootOptions{pname: "neo-test"}, nil)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.header, config.Http.ReadHeaderTimeout)
+			require.Equal(t, tt.idle, config.Http.IdleTimeout)
+		})
+	}
+	_, err := NewHttp(WithHttpReadHeaderTimeout(-time.Second))
+	require.Error(t, err)
+	_, err = NewHttp(WithHttpIdleTimeout(-time.Second))
+	require.Error(t, err)
+
+	for _, tc := range []struct {
+		name   string
+		http   string
+		header time.Duration
+		idle   time.Duration
+	}{
+		{name: "omitted", http: `Listeners = []`, header: 10 * time.Second, idle: 2 * time.Minute},
+		{name: "explicit zero", http: `ReadHeaderTimeout = "0", IdleTimeout = "0"`},
+	} {
+		t.Run("custom config "+tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "server.conf")
+			content := "module \"machbase.com/neo-server\" {\n config {\n Http = { " + tc.http + " }\n }\n}"
+			require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+			_, config, err := loadServerConfiguration([]string{"neo", "serve"}, "edge", false, serverBootOptions{configFile: path, pname: "neo-test"}, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.header, config.Http.ReadHeaderTimeout)
+			require.Equal(t, tc.idle, config.Http.IdleTimeout)
+		})
+	}
+}
+
 func TestLoadServerConfigurationFlagParsing(t *testing.T) {
 	for _, tt := range []struct {
 		name        string

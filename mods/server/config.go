@@ -56,12 +56,19 @@ type Config struct {
 	notifyShutdown   func()
 }
 
+const (
+	defaultHTTPReadHeaderTimeout = 10 * time.Second
+	defaultHTTPIdleTimeout       = 2 * time.Minute
+)
+
 func NewConfig() *Config {
 	return newConfig("auto", false)
 }
 
 func newConfig(preferredPreset string, headless bool) *Config {
 	conf := Config{}
+	conf.Http.ReadHeaderTimeout = defaultHTTPReadHeaderTimeout
+	conf.Http.IdleTimeout = defaultHTTPIdleTimeout
 	switch strings.ToLower(preferredPreset) {
 	case "fog":
 		conf.MachbasePreset = PresetFog
@@ -96,18 +103,30 @@ type HttpConfig struct {
 	Listeners []string
 	WebDir    string
 
-	NoAppendWorker  bool // deprecated, left for previous version's configuration file compatibility
-	EnableWebUI     bool // deprecated, left for previous version's configuration file compatibility
-	EnableTokenAuth bool
-	DebugMode       bool
-	AllowStatz      []string
-	StatzToken      string
-	QueryCypher     string // format: "alg=AES key=1234567890abcdef pad=pkcs5"
-	DebugLatency    string
-	WriteBufSize    int
-	ReadBufSize     int
-	Linger          int
-	KeepAlive       int
+	NoAppendWorker    bool // deprecated, left for previous version's configuration file compatibility
+	EnableWebUI       bool // deprecated, left for previous version's configuration file compatibility
+	EnableTokenAuth   bool
+	DebugMode         bool
+	AllowStatz        []string
+	StatzToken        string
+	QueryCypher       string // format: "alg=AES key=1234567890abcdef pad=pkcs5"
+	DebugLatency      string
+	WriteBufSize      int
+	ReadBufSize       int
+	Linger            int
+	KeepAlive         int
+	ReadHeaderTimeout time.Duration
+	IdleTimeout       time.Duration
+}
+
+func (c HttpConfig) validateTimeouts() error {
+	if c.ReadHeaderTimeout < 0 {
+		return fmt.Errorf("HTTP ReadHeaderTimeout must not be negative")
+	}
+	if c.IdleTimeout < 0 {
+		return fmt.Errorf("HTTP IdleTimeout must not be negative")
+	}
+	return nil
 }
 
 type MqttConfig struct {
