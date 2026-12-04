@@ -63,10 +63,22 @@ func TestMain(m *testing.M) {
 	}
 	projRootDir = filepath.Join(filepath.Dir(filename), "../../")
 
-	prefDir := filepath.Join(projRootDir, "tmp", "test", "pref")
+	testTmpDir := filepath.Join(projRootDir, "tmp")
+	if dir := os.Getenv("NEO_SERVER_TEST_TMP_DIR"); dir != "" {
+		var err error
+		testTmpDir, err = os.MkdirTemp(dir, "server-test-")
+		if err != nil {
+			panic(err)
+		}
+	}
+	prefDir := filepath.Join(testTmpDir, "test", "pref")
 	fileDir := filepath.Join(projRootDir, "mods", "server", "test")
-	dataDir := filepath.Join(projRootDir, "tmp", "test", "machbase_home")
-	binPath := filepath.Join(projRootDir, "tmp", "machbase-neo")
+	dataDir := filepath.Join(testTmpDir, "test", "machbase_home")
+	binPath := filepath.Join(testTmpDir, "machbase-neo")
+	if testTmpDir != filepath.Join(projRootDir, "tmp") {
+		prefDir = filepath.Join(testTmpDir, "pref")
+		dataDir = filepath.Join(testTmpDir, "db")
+	}
 	if runtime.GOOS == "windows" {
 		binPath += ".exe"
 	}
@@ -226,11 +238,18 @@ func TestMain(m *testing.M) {
 	}()
 
 	// run tests
-	m.Run()
+	exitCode := m.Run()
 
 	// cleanup
 	booter.NotifySignal()
 	<-serverBeforeStopC
+	if testTmpDir != filepath.Join(projRootDir, "tmp") {
+		if err := os.RemoveAll(testTmpDir); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			exitCode = 1
+		}
+	}
+	os.Exit(exitCode)
 }
 
 func TestDoRestore(t *testing.T) {

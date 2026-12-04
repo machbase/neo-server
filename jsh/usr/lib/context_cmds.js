@@ -106,9 +106,9 @@ function connectHandler(args, env) {
     }
     const connection = args[0] || '';
     const { host, user, password, hostChanged } = parseConnection(connection, env);
-    const prevHost = env.get('NEOSHELL_HOST');
     const prevUser = env.get('NEOSHELL_USER') || 'sys';
     const prevPassword = env.get('NEOSHELL_PASSWORD') || 'manager';
+    const restoreSession = session.saveSession();
     try {
         const err = hostChanged ? session.reconnect(host, user, password) : session.switchUser(user, password);
         if (err !== undefined) {
@@ -122,20 +122,12 @@ function connectHandler(args, env) {
 
     // A successful HTTP login above only proves the credentials are valid; it does not
     // prove the new user can actually open a mach connection to the currently selected
-    // database (if any), so verify that before committing the change to env. If this
-    // fails, best-effort revert the in-process session back to the previous user so
-    // this process's state does not silently diverge from what env reports.
+    // database (if any), so verify that before committing the change to env.
     const database = env.get('NEOSHELL_DATABASE');
     const verifyErr = verifyMachConnect({ ...session.getMachCliConfig(), database });
     if (verifyErr) {
         console.println("Error: failed to connect:", verifyErr);
-        try {
-            if (hostChanged) {
-                session.reconnect(prevHost, prevUser, prevPassword);
-            } else {
-                session.switchUser(prevUser, prevPassword);
-            }
-        } catch (_) { }
+        restoreSession();
         return 1;
     }
 
@@ -144,6 +136,10 @@ function connectHandler(args, env) {
     }
     env.set('NEOSHELL_USER', user);
     env.set('NEOSHELL_PASSWORD', password);
+    if (user !== prevUser || password !== prevPassword) {
+        env.set('NEOSHELL_IDENTITY_FILE', null);
+        env.set('NEOSHELL_SERVER_IDENTITY', null);
+    }
     return 0;
 }
 

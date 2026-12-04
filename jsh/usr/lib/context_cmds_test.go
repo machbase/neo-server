@@ -21,6 +21,7 @@ type fakeSessionCalls struct {
 	useDatabase   []string
 	switchUserErr string
 	reconnectErr  string
+	restored      int
 	// machConnectErr, when non-empty, makes the fake @jsh/machcli module's connect()
 	// throw this as an error, simulating e.g. a missing CONNECT privilege.
 	machConnectErr string
@@ -45,6 +46,9 @@ func registerFakeSession(jr *engine.JSRuntime, calls *fakeSessionCalls) {
 				return errors.New(calls.reconnectErr)
 			}
 			return nil
+		})
+		exports.Set("saveSession", func() func() {
+			return func() { calls.restored++ }
 		})
 		exports.Set("useDatabase", func(name string) {
 			calls.useDatabase = append(calls.useDatabase, name)
@@ -183,13 +187,14 @@ func TestContextCommandsConnectUserPasswordOnlySwitchesUser(t *testing.T) {
 	calls := &fakeSessionCalls{}
 	out := runContextCommandsScript(t, `
 		const contextCommands = require('/usr/lib/context_cmds');
-		const store = { NEOSHELL_HOST: 'oldhost:5654', NEOSHELL_USER: 'sys', NEOSHELL_PASSWORD: 'manager' };
+		const store = { NEOSHELL_HOST: 'oldhost:5654', NEOSHELL_USER: 'sys', NEOSHELL_PASSWORD: 'manager', NEOSHELL_IDENTITY_FILE: '@/server-key', NEOSHELL_SERVER_IDENTITY: 'true' };
 		const env = { get(k) { return store[k]; }, set(k, v) { store[k] = v; } };
 		const exitCode = contextCommands.tryHandle(['connect', 'demo/secret'], env);
 		console.println('exitCode:', exitCode, 'user:', env.get('NEOSHELL_USER'), 'password:', env.get('NEOSHELL_PASSWORD'), 'host:', env.get('NEOSHELL_HOST'));
+		console.println('identity:', env.get('NEOSHELL_IDENTITY_FILE'), 'serverIdentity:', env.get('NEOSHELL_SERVER_IDENTITY'));
 	`, calls)
 
-	if out != "exitCode: 0 user: demo password: secret host: oldhost:5654\n" {
+	if out != "exitCode: 0 user: demo password: secret host: oldhost:5654\nidentity: null serverIdentity: null\n" {
 		t.Fatalf("output = %q", out)
 	}
 	if len(calls.switchUser) != 1 || calls.switchUser[0] != [2]string{"demo", "secret"} {
@@ -225,27 +230,26 @@ func TestContextCommandsConnectBlockedByPrivilegeCheckRollsBack(t *testing.T) {
 	calls := &fakeSessionCalls{machConnectErr: "MACHCLI-ERR-2835, The user does not have (CONNECT) privilege on database(FACTORY_A)"}
 	out := runContextCommandsScript(t, `
 		const contextCommands = require('/usr/lib/context_cmds');
-		const store = { NEOSHELL_HOST: 'oldhost:5654', NEOSHELL_USER: 'sys', NEOSHELL_PASSWORD: 'manager', NEOSHELL_DATABASE: 'FACTORY_A' };
+		const store = { NEOSHELL_HOST: 'oldhost:5654', NEOSHELL_USER: 'sys', NEOSHELL_PASSWORD: 'manager', NEOSHELL_DATABASE: 'FACTORY_A', NEOSHELL_IDENTITY_FILE: '@/server-key', NEOSHELL_SERVER_IDENTITY: 'true' };
 		const env = { get(k) { return store[k]; }, set(k, v) { store[k] = v; } };
 		const exitCode = contextCommands.tryHandle(['connect', 'demo/secret'], env);
 		console.println('exitCode:', exitCode, 'user:', env.get('NEOSHELL_USER'), 'password:', env.get('NEOSHELL_PASSWORD'));
+		console.println('identity:', env.get('NEOSHELL_IDENTITY_FILE'), 'serverIdentity:', env.get('NEOSHELL_SERVER_IDENTITY'));
 	`, calls)
 
 	want := "Error: failed to connect: MACHCLI-ERR-2835, The user does not have (CONNECT) privilege on database(FACTORY_A)\n" +
-		"exitCode: 1 user: sys password: manager\n"
+		"exitCode: 1 user: sys password: manager\nidentity: @/server-key serverIdentity: true\n"
 	if out != want {
 		t.Fatalf("output = %q, want %q", out, want)
 	}
-	// switchUser is called twice: once for the attempted `connect demo/secret`,
-	// and once more to roll back to the previous user after the privilege check fails.
-	if len(calls.switchUser) != 2 {
-		t.Fatalf("switchUser calls = %+v, want 2 calls (attempt + rollback)", calls.switchUser)
+	if len(calls.switchUser) != 1 {
+		t.Fatalf("switchUser calls = %+v, want 1 call", calls.switchUser)
 	}
 	if calls.switchUser[0] != [2]string{"demo", "secret"} {
 		t.Fatalf("switchUser[0] = %+v, want [demo secret]", calls.switchUser[0])
 	}
-	if calls.switchUser[1] != [2]string{"sys", "manager"} {
-		t.Fatalf("switchUser[1] (rollback) = %+v, want [sys manager]", calls.switchUser[1])
+	if calls.restored != 1 {
+		t.Fatalf("session restore calls = %d, want 1", calls.restored)
 	}
 }
 
