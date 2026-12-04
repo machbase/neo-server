@@ -65,10 +65,22 @@ func TestMain(m *testing.M) {
 	}
 	projRootDir = filepath.Join(filepath.Dir(filename), "../../")
 
-	prefDir := filepath.Join(projRootDir, "tmp", "test", "pref")
+	testTmpDir := filepath.Join(projRootDir, "tmp")
+	if dir := os.Getenv("NEO_SERVER_TEST_TMP_DIR"); dir != "" {
+		var err error
+		testTmpDir, err = os.MkdirTemp(dir, "t")
+		if err != nil {
+			panic(err)
+		}
+	}
+	prefDir := filepath.Join(testTmpDir, "test", "pref")
 	fileDir := filepath.Join(projRootDir, "mods", "server", "test")
-	dataDir := filepath.Join(projRootDir, "tmp", "test", "machbase_home")
-	binPath := filepath.Join(projRootDir, "tmp", "machbase-neo")
+	dataDir := filepath.Join(testTmpDir, "test", "machbase_home")
+	binPath := filepath.Join(testTmpDir, "machbase-neo")
+	if testTmpDir != filepath.Join(projRootDir, "tmp") {
+		prefDir = filepath.Join(testTmpDir, "pref")
+		dataDir = filepath.Join(testTmpDir, "db")
+	}
 	if runtime.GOOS == "windows" {
 		binPath += ".exe"
 	}
@@ -228,11 +240,18 @@ func TestMain(m *testing.M) {
 	}()
 
 	// run tests
-	m.Run()
+	exitCode := m.Run()
 
 	// cleanup
 	booter.NotifySignal()
 	<-serverBeforeStopC
+	if testTmpDir != filepath.Join(projRootDir, "tmp") {
+		if err := os.RemoveAll(testTmpDir); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			exitCode = 1
+		}
+	}
+	os.Exit(exitCode)
 }
 
 func TestDoRestore(t *testing.T) {
@@ -728,6 +747,22 @@ func TestShellUser(t *testing.T) {
 			},
 		},
 	}
+	otp := spi.IssueToken()
+	require.NotEmpty(t, otp)
+	otpArgs := append([]string{}, shellArgs...)
+	otpArgs = append(otpArgs, "--password", "$otp$"+otp, "--identity-file", "@"+httpServer.authServer.ServerPrivateKeyPath(), "run", scriptPath)
+	tests = append(tests, ShellTestCase{
+		name: "run_user_script_after_server_key_login",
+		args: otpArgs,
+		expectFunc: func(t *testing.T, output string) error {
+			require.NotContains(t, output, "MACHCLI-ERR-483")
+			require.Contains(t, output, "table created.")
+			require.Contains(t, output, "3 rows selected.")
+			require.Contains(t, output, "4 rows selected.")
+			require.Contains(t, output, "user dropped.")
+			return nil
+		},
+	})
 	for _, tt := range tests {
 		runShellTestCase(t, tt)
 	}

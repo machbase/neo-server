@@ -34,10 +34,11 @@ type Config struct {
 	Password     string
 	IdentityFile string
 
-	httpProto string
-	httpHost  string
-	httpPort  int
-	httpUnix  string // for unix socket, holds socket path
+	serverIdentity bool
+	httpProto      string
+	httpHost       string
+	httpPort       int
+	httpUnix       string // for unix socket, holds socket path
 
 	machHost string
 	machPort int
@@ -307,17 +308,22 @@ type MachCliConfig struct {
 }
 
 func GetMachCliConfig() MachCliConfig {
+	user := defaultSession.User
 	password := defaultSession.Password
 	identityFile := defaultSession.IdentityFile
 	if identityFile != "" && strings.HasPrefix(password, "$otp$") {
 		// If IdentityFile is provided and password is OTP,
 		// use auth key pair for authentication and ignore the OTP password.
 		password = ""
+		username, proxied := api.ParseUserName(user)
+		if defaultSession.serverIdentity && !proxied && username.Proxy == "" && !strings.EqualFold(username.Login, "sys") {
+			user = "sys as " + user
+		}
 	}
 	return MachCliConfig{
 		Host:         defaultSession.machHost,
 		Port:         defaultSession.machPort,
-		User:         defaultSession.User,
+		User:         user,
 		Password:     password,
 		IdentityFile: identityFile,
 	}
@@ -333,6 +339,8 @@ func SwitchUser(user, password string) error {
 	}
 	defaultSession.User = user
 	defaultSession.Password = password
+	defaultSession.IdentityFile = ""
+	defaultSession.serverIdentity = false
 	defaultSession.accessToken = result.accessToken
 	defaultSession.refreshToken = result.refreshToken
 	return nil

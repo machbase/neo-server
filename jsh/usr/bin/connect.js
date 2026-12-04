@@ -41,9 +41,13 @@ if (showHelp) {
 
 const user = env.get('NEOSHELL_USER');
 const password = env.get('NEOSHELL_PASSWORD');
+const identityFile = env.get('NEOSHELL_IDENTITY_FILE');
+const serverIdentity = env.get('NEOSHELL_SERVER_IDENTITY');
 
 env.set('NEOSHELL_USER', null);
 env.set('NEOSHELL_PASSWORD', null);
+env.set('NEOSHELL_IDENTITY_FILE', null);
+env.set('NEOSHELL_SERVER_IDENTITY', null);
 
 if (connection && connection.length > 0) {
     // connect [user:password@]host[:port]
@@ -71,8 +75,12 @@ if (connection && connection.length > 0) {
     }
 }
 
-process.exec('neo-shell')
-
+try {
+    process.exec('neo-shell')
+} finally {
+    env.set('NEOSHELL_USER', user);
+    env.set('NEOSHELL_PASSWORD', password);
+    env.set('NEOSHELL_IDENTITY_FILE', identityFile);
+    env.set('NEOSHELL_SERVER_IDENTITY', serverIdentity);
+}
 console.println("disconnected from neo-shell");
-env.set('NEOSHELL_USER', user);
-env.set('NEOSHELL_PASSWORD', password);

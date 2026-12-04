@@ -143,6 +143,11 @@ func neoShellConfigure(executables []string, args []string) func(conf *engine.Co
 		conf.Env["NEOSHELL_USER"] = extFlags.Get("user").value
 		conf.Env["NEOSHELL_PASSWORD"] = engine.SecureString(extFlags.Get("password").value)
 		conf.Env["NEOSHELL_IDENTITY_FILE"] = extFlags.Get("identity-file").value
+		serverIdentity, ok := conf.Env["NEOSHELL_SERVER_IDENTITY"].(string)
+		if !ok {
+			serverIdentity = os.Getenv("NEOSHELL_SERVER_IDENTITY")
+			conf.Env["NEOSHELL_SERVER_IDENTITY"] = serverIdentity
+		}
 
 		conf.Aliases["jsh"] = "/sbin/shell.js"
 		conf.Aliases["describe"] = "show table"
@@ -151,11 +156,12 @@ func neoShellConfigure(executables []string, args []string) func(conf *engine.Co
 		// configure default session before engine creation so SERVICE_CONTROLLER
 		// is available during filesystem mount setup.
 		if err := Configure(Config{
-			Server:       extFlags.Get("server").value,
-			User:         extFlags.Get("user").value,
-			Password:     extFlags.Get("password").value,
-			IdentityFile: extFlags.Get("identity-file").value,
-			env:          map[string]any{},
+			Server:         extFlags.Get("server").value,
+			User:           extFlags.Get("user").value,
+			Password:       extFlags.Get("password").value,
+			IdentityFile:   extFlags.Get("identity-file").value,
+			serverIdentity: serverIdentity == "true",
+			env:            map[string]any{},
 		}); err != nil {
 			if err == ErrUserOrPasswordIncorrect {
 				fmt.Println("Login failed: user or password is incorrect")

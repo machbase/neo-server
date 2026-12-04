@@ -107,6 +107,8 @@ function runSqlStatements(statements, stopOnError = false) {
                         } else {
                             process.env.set('NEOSHELL_USER', user);
                             process.env.set('NEOSHELL_PASSWORD', password);
+                            process.env.set('NEOSHELL_IDENTITY_FILE', null);
+                            process.env.set('NEOSHELL_SERVER_IDENTITY', null);
                         }
                     } catch (err) {
                         console.println("Error: failed to switch user");
