@@ -247,7 +247,8 @@ func (svr *sshd) passwordHandler(ctx ssh.Context, password string) bool {
 		user = strings.Split(user, ":")[0]
 	}
 	user = strings.ToLower(user)
-	if username, proxied := spi.ParseUserName(user); proxied {
+	username, proxied := spi.ParseUserName(user)
+	if proxied {
 		user = username.Login
 	}
 
@@ -281,6 +282,14 @@ func (svr *sshd) passwordHandler(ctx ssh.Context, password string) bool {
 		return false
 	}
 	ctx.SetValue(sshContextUserKey, user)
+	if proxied {
+		token := spi.IssueToken()
+		if token == "" {
+			svr.log.Warnf("issue token failed for user %s", user)
+			return false
+		}
+		password = "$otp$" + token
+	}
 	// pass the password to the ssh session context for later use in shell environment variable.
 	// it is needed for the neo-shell/jsh to work with database connection.
 	ctx.SetValue(sshContextPasswordKey, password)
@@ -369,12 +378,15 @@ func (svr *sshd) findShell(ss ssh.Session) (string, *SshShell, string) {
 	var command string
 
 	user := ss.User()
-	if username, proxied := spi.ParseUserName(user); proxied {
+	username, proxied := spi.ParseUserName(user)
+	if proxied {
 		user = username.Proxy
 	}
 	uc := svr.splitUserAndShell(user)
 	if authenticatedUser, ok := ss.Context().Value(sshContextUserKey).(string); ok && authenticatedUser != "" {
-		uc.user = authenticatedUser
+		if !proxied || !strings.EqualFold(username.Login, authenticatedUser) {
+			uc.user = authenticatedUser
+		}
 	}
 	user, shellId, command = uc.user, uc.shellId, uc.command
 	if command != "" {
@@ -434,9 +446,6 @@ func (svr *sshd) findAndConfigureShell(ss ssh.Session) (string, *SshShell, func(
 		return user, shell, func() {}
 	}
 
-	// ssh context contains the password only when it provided by the client.
-	// If it contains the password, the client is web terminal.
-	// If the clients is ssh client, the password is not provided in the context for security reason.
 	secretPassword := ""
 	pass := ss.Context().Value(sshContextPasswordKey)
 	if password, ok := pass.(string); ok && password != "" {
@@ -446,7 +455,9 @@ func (svr *sshd) findAndConfigureShell(ss ssh.Session) (string, *SshShell, func(
 	if secretPassword != "" {
 		secretEnv = append(secretEnv, "NEOSHELL_PASSWORD", secretPassword)
 	}
-	secretEnv = append(secretEnv, "NEOSHELL_IDENTITY_FILE", "@"+svr.serverKeyPath)
+	if strings.HasPrefix(secretPassword, "$otp$") {
+		secretEnv = append(secretEnv, "NEOSHELL_IDENTITY_FILE", "@"+svr.serverKeyPath, "NEOSHELL_SERVER_IDENTITY", "true")
+	}
 	cleanupSecret := svr.appendNeoShellSecretEnv(shell, secretEnv...)
 
 	if svr.authServer.serviceController != nil {
@@ -478,6 +489,7 @@ func (svr *sshd) commandHandler(ss ssh.Session) {
 			"NEOSHELL_USER", user,
 			"NEOSHELL_PASSWORD", "$otp$" + token,
 			"NEOSHELL_IDENTITY_FILE", "@" + svr.serverKeyPath,
+			"NEOSHELL_SERVER_IDENTITY", "true",
 		}
 		cleanupSecret := svr.appendNeoShellSecretEnv(shell, secretEnv...)
 		defer cleanupSecret()

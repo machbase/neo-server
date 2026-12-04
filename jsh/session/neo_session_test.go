@@ -235,11 +235,13 @@ func TestSwitchUserUpdatesDefaultSession(t *testing.T) {
 	defer srv.Close()
 
 	defaultSession = Config{
-		Server:       strings.TrimPrefix(srv.URL, "http://"),
-		User:         "sys",
-		Password:     "manager",
-		accessToken:  "old-access-token",
-		refreshToken: "old-refresh-token",
+		Server:         strings.TrimPrefix(srv.URL, "http://"),
+		User:           "sys",
+		Password:       "$otp$test",
+		IdentityFile:   "@/server-key",
+		serverIdentity: true,
+		accessToken:    "old-access-token",
+		refreshToken:   "old-refresh-token",
 	}
 
 	if err := SwitchUser("demo", "secret"); err != nil {
@@ -257,11 +259,52 @@ func TestSwitchUserUpdatesDefaultSession(t *testing.T) {
 	if defaultSession.Password != "secret" {
 		t.Fatalf("defaultSession.Password = %q, want secret", defaultSession.Password)
 	}
+	if got := GetMachCliConfig(); got.User != "demo" || got.Password != "secret" || got.IdentityFile != "" || defaultSession.serverIdentity {
+		t.Fatalf("credentials retained after switching user: %+v", got)
+	}
 	if defaultSession.accessToken != "new-access-token" {
 		t.Fatalf("defaultSession.accessToken = %q, want new-access-token", defaultSession.accessToken)
 	}
 	if defaultSession.refreshToken != "new-refresh-token" {
 		t.Fatalf("defaultSession.refreshToken = %q, want new-refresh-token", defaultSession.refreshToken)
+	}
+}
+
+func TestGetMachCliConfigServerKeyProxy(t *testing.T) {
+	prev := defaultSession
+	t.Cleanup(func() { defaultSession = prev })
+	for _, tc := range []struct {
+		name, user, password, identity string
+		serverIdentity                 bool
+		wantUser, wantPassword         string
+	}{
+		{"sys server key", "sys", "$otp$token", "@/server-key", true, "sys", ""},
+		{"user server key", "demo", "$otp$token", "@/server-key", true, "sys as demo", ""},
+		{"existing proxy", "sys as demo", "$otp$token", "@/server-key", true, "sys as demo", ""},
+		{"sys as sys", "sys as sys", "$otp$token", "@/server-key", true, "sys as sys", ""},
+		{"user key with otp", "demo", "$otp$token", "@/user-key", false, "demo", ""},
+		{"password", "demo", "password", "", false, "demo", "password"},
+		{"explicit identity", "demo", "password", "@/user-key", false, "demo", "password"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defaultSession = Config{User: tc.user, Password: tc.password, IdentityFile: tc.identity, serverIdentity: tc.serverIdentity}
+			got := GetMachCliConfig()
+			if got.User != tc.wantUser || got.Password != tc.wantPassword || got.IdentityFile != tc.identity {
+				t.Fatalf("GetMachCliConfig() = %+v, want user %q, password %q, identity %q", got, tc.wantUser, tc.wantPassword, tc.identity)
+			}
+		})
+	}
+}
+
+func TestSaveSessionRestoresAuthentication(t *testing.T) {
+	prev := defaultSession
+	t.Cleanup(func() { defaultSession = prev })
+	defaultSession = Config{User: "demo", Password: "$otp$token", IdentityFile: "@/server-key", serverIdentity: true, Database: "TESTDB", accessToken: "original"}
+	restore := SaveSession()
+	defaultSession = Config{User: "other"}
+	restore()
+	if got := GetMachCliConfig(); got.User != "sys as demo" || got.IdentityFile != "@/server-key" || got.Database != "TESTDB" || defaultSession.accessToken != "original" {
+		t.Fatalf("session not restored: %+v", got)
 	}
 }
 
@@ -397,17 +440,19 @@ func TestSwitchUserLoginFailurePreservesSession(t *testing.T) {
 	defer srv.Close()
 
 	defaultSession = Config{
-		Server:       strings.TrimPrefix(srv.URL, "http://"),
-		User:         "sys",
-		Password:     "manager",
-		accessToken:  "old-access-token",
-		refreshToken: "old-refresh-token",
+		Server:         strings.TrimPrefix(srv.URL, "http://"),
+		User:           "sys",
+		Password:       "$otp$test",
+		IdentityFile:   "@/server-key",
+		serverIdentity: true,
+		accessToken:    "old-access-token",
+		refreshToken:   "old-refresh-token",
 	}
 
 	if err := SwitchUser("demo", "secret"); err == nil {
 		t.Fatal("SwitchUser() error = nil, want login failure")
 	}
-	if defaultSession.User != "sys" || defaultSession.Password != "manager" || defaultSession.accessToken != "old-access-token" || defaultSession.refreshToken != "old-refresh-token" {
+	if defaultSession.User != "sys" || defaultSession.Password != "$otp$test" || defaultSession.IdentityFile != "@/server-key" || !defaultSession.serverIdentity || defaultSession.accessToken != "old-access-token" || defaultSession.refreshToken != "old-refresh-token" {
 		t.Fatalf("session changed after failed login: %+v", defaultSession)
 	}
 }
@@ -809,10 +854,19 @@ func TestReconnectReplacesSession(t *testing.T) {
 	if defaultSession.User != "demo" || defaultSession.Password != "secret" {
 		t.Fatalf("defaultSession user/password = %q/%q, want demo/secret", defaultSession.User, defaultSession.Password)
 	}
-	if defaultSession.IdentityFile != "/tmp/id_rsa" {
-		t.Fatalf("defaultSession.IdentityFile = %q, want preserved /tmp/id_rsa", defaultSession.IdentityFile)
+	if defaultSession.IdentityFile != "" {
+		t.Fatalf("defaultSession.IdentityFile = %q, want cleared identity", defaultSession.IdentityFile)
 	}
 	if defaultSession.accessToken != "reconnect-access-token" {
 		t.Fatalf("defaultSession.accessToken = %q, want reconnect-access-token", defaultSession.accessToken)
+	}
+	defaultSession.IdentityFile = "@/server-key"
+	defaultSession.serverIdentity = true
+	defaultSession.Database = "TESTDB"
+	if err := Reconnect(serverAddr, "demo", "secret"); err != nil {
+		t.Fatalf("Reconnect() with unchanged credentials error = %v", err)
+	}
+	if defaultSession.IdentityFile != "@/server-key" || !defaultSession.serverIdentity || defaultSession.Database != "TESTDB" {
+		t.Fatalf("Reconnect() lost existing connection context: %+v", defaultSession)
 	}
 }

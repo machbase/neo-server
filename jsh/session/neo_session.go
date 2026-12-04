@@ -28,6 +28,7 @@ func Module(_ context.Context, rt *goja.Runtime, module *goja.Object) {
 	exports.Set("getMachCliConfig", GetMachCliConfig)
 	exports.Set("switchUser", SwitchUser)
 	exports.Set("reconnect", Reconnect)
+	exports.Set("saveSession", SaveSession)
 	exports.Set("useDatabase", UseDatabase)
 	exports.Set("getCurrentDatabase", GetCurrentDatabase)
 }
@@ -54,10 +55,11 @@ type Config struct {
 	// (see machcli.Config.Database) instead of running "USE .." per statement.
 	Database string
 
-	httpProto string
-	httpHost  string
-	httpPort  int
-	httpUnix  string // for unix socket, holds socket path
+	serverIdentity bool
+	httpProto      string
+	httpHost       string
+	httpPort       int
+	httpUnix       string // for unix socket, holds socket path
 
 	machHost string
 	machPort int
@@ -328,17 +330,22 @@ type MachCliConfig struct {
 }
 
 func GetMachCliConfig() MachCliConfig {
+	user := defaultSession.User
 	password := defaultSession.Password
 	identityFile := defaultSession.IdentityFile
 	if identityFile != "" && strings.HasPrefix(password, "$otp$") {
 		// If IdentityFile is provided and password is OTP,
 		// use auth key pair for authentication and ignore the OTP password.
 		password = ""
+		username, proxied := spi.ParseUserName(user)
+		if defaultSession.serverIdentity && !proxied && username.Proxy == "" && !strings.EqualFold(username.Login, "sys") {
+			user = "sys as " + user
+		}
 	}
 	return MachCliConfig{
 		Host:         defaultSession.machHost,
 		Port:         defaultSession.machPort,
-		User:         defaultSession.User,
+		User:         user,
 		Password:     password,
 		IdentityFile: identityFile,
 		Database:     defaultSession.Database,
@@ -353,6 +360,10 @@ func SwitchUser(user, password string) error {
 	if err != nil {
 		return err
 	}
+	if user != defaultSession.User || password != defaultSession.Password {
+		defaultSession.IdentityFile = ""
+		defaultSession.serverIdentity = false
+	}
 	defaultSession.User = user
 	defaultSession.Password = password
 	defaultSession.accessToken = result.accessToken
@@ -365,12 +376,17 @@ func SwitchUser(user, password string) error {
 // that Configure() performs. It is used by the `connect` shell command so that changing
 // the host no longer requires spawning a nested child shell process.
 func Reconnect(server, user, password string) error {
-	return Configure(Config{
-		Server:       server,
-		User:         user,
-		Password:     password,
-		IdentityFile: defaultSession.IdentityFile,
-	})
+	conf := Config{Server: server, User: user, Password: password, Database: defaultSession.Database}
+	if user == defaultSession.User && password == defaultSession.Password {
+		conf.IdentityFile = defaultSession.IdentityFile
+		conf.serverIdentity = defaultSession.serverIdentity
+	}
+	return Configure(conf)
+}
+
+func SaveSession() func() {
+	saved := defaultSession
+	return func() { defaultSession = saved }
 }
 
 // UseDatabase records the database selected by the `use <database>` shell command.
