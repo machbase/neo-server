@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -328,6 +329,67 @@ func TestBackupdHandleArchiveConnectPaths(t *testing.T) {
 		require.Equal(t, http.StatusOK, w.Code)
 		waitBackupSettled(t, s, 5*time.Second)
 	})
+}
+
+func TestBackupMountRequestCancellation(t *testing.T) {
+	original := connectDefault
+	t.Cleanup(func() { connectDefault = original })
+	for _, phase := range []string{"connect", "execute"} {
+		t.Run(phase, func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			defer close(release)
+			if phase == "connect" {
+				connectDefault = func(ctx context.Context) (*sql.Conn, error) {
+					close(started)
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-release:
+						return nil, errors.New("test released")
+					}
+				}
+			} else {
+				conn := newMockSQLConn(t, sqlMockBehavior{
+					onExecContext: func(ctx context.Context, _ string) error {
+						close(started)
+						select {
+						case <-ctx.Done():
+							return ctx.Err()
+						case <-release:
+							return errors.New("test released")
+						}
+					},
+				})
+				connectDefault = func(context.Context) (*sql.Conn, error) { return conn, nil }
+			}
+			s := NewBackupd(WithBackupdBaseDir("/"))
+			router := gin.New()
+			router.POST("/mount/:name", s.handleMount)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req := httptest.NewRequest(http.MethodPost, "/mount/test", strings.NewReader(`{"path":"backup"}`)).WithContext(ctx)
+			req.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				router.ServeHTTP(recorder, req)
+			}()
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("database operation did not start")
+			}
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("database operation did not stop")
+			}
+			require.Contains(t, recorder.Body.String(), "context canceled")
+		})
+	}
 }
 
 func TestBackupdHandleArchiveDatabaseTarget(t *testing.T) {
@@ -1048,11 +1110,12 @@ func removeAllWithRetry(path string, timeout time.Duration) error {
 var mockSQLDriverSeq atomic.Uint64
 
 type sqlMockBehavior struct {
-	queryErr error
-	execErr  error
-	onExec   func(sqlText string)
-	columns  []string
-	rows     [][]driver.Value
+	queryErr      error
+	execErr       error
+	onExec        func(sqlText string)
+	onExecContext func(context.Context, string) error
+	columns       []string
+	rows          [][]driver.Value
 }
 
 func newMockSQLConn(t *testing.T, behavior sqlMockBehavior) *sql.Conn {
@@ -1095,7 +1158,12 @@ func (c *sqlMockConn) Close() error { return nil }
 
 func (c *sqlMockConn) Begin() (driver.Tx, error) { return nil, assertErr("not implemented") }
 
-func (c *sqlMockConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+func (c *sqlMockConn) ExecContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if c.behavior.onExecContext != nil {
+		if err := c.behavior.onExecContext(ctx, query); err != nil {
+			return nil, err
+		}
+	}
 	if c.behavior.onExec != nil {
 		c.behavior.onExec(query)
 	}

@@ -48,32 +48,39 @@ import (
 // Factory
 func NewHttp(options ...HttpOption) (*httpd, error) {
 	s := &httpd{
-		log:      logging.GetLog("httpd"),
-		jwtCache: NewJwtCache(),
-		pathMap:  map[string]string{},
+		log:               logging.GetLog("httpd"),
+		jwtCache:          NewJwtCache(),
+		pathMap:           map[string]string{},
+		readHeaderTimeout: defaultHTTPReadHeaderTimeout,
+		idleTimeout:       defaultHTTPIdleTimeout,
 	}
 	for _, opt := range options {
 		opt(s)
+	}
+	if s.readHeaderTimeout < 0 || s.idleTimeout < 0 {
+		return nil, errors.New("HTTP timeouts must not be negative")
 	}
 	return s, nil
 }
 
 type httpd struct {
-	log   logging.Log
-	alive bool
+	log logging.Log
 
 	listenAddresses []string
 	enableTokenAuth atomic.Bool // read per-request; safe to flip at runtime
 	mqttWsHandler   func(*gin.Context)
 
-	httpServer *http.Server
-	listeners  []net.Listener
-	jwtCache   JwtCache
+	lifecycleMu sync.Mutex
+	httpServer  *http.Server
+	listeners   []net.Listener
+	connections *httpConnections
+	jwtCache    JwtCache
 
 	authServer        *Server
 	serviceController *service.Controller
 	tqlLoader         tql.Loader
 	serverFs          *WorkspaceFileSystem
+	connectUser       func(context.Context, string) (*sql.Conn, error)
 
 	eulaPassed             bool
 	eulaFilePath           string
@@ -87,6 +94,8 @@ type httpd struct {
 	writeBufSize           int
 	linger                 int
 	keepAlive              int
+	readHeaderTimeout      time.Duration
+	idleTimeout            time.Duration
 	experimentModeProvider func() bool
 	uiContentFs            http.FileSystem
 
@@ -187,6 +196,18 @@ func WithHttpKeepAlive(keepAlive int) HttpOption {
 	}
 }
 
+func WithHttpReadHeaderTimeout(timeout time.Duration) HttpOption {
+	return func(s *httpd) {
+		s.readHeaderTimeout = timeout
+	}
+}
+
+func WithHttpIdleTimeout(timeout time.Duration) HttpOption {
+	return func(s *httpd) {
+		s.idleTimeout = timeout
+	}
+}
+
 func WithHttpLinger(linger int) HttpOption {
 	return func(s *httpd) {
 		s.linger = linger
@@ -283,7 +304,11 @@ func WithHttpPathMap(name string, realPath string) HttpOption {
 }
 
 func (svr *httpd) Start() error {
-	svr.alive = true
+	svr.lifecycleMu.Lock()
+	defer svr.lifecycleMu.Unlock()
+	if svr.httpServer != nil {
+		return errors.New("HTTP server is already started")
+	}
 
 	if svr.debugMode {
 		gin.SetMode(gin.DebugMode)
@@ -291,14 +316,29 @@ func (svr *httpd) Start() error {
 		gin.SetMode(gin.ReleaseMode)
 	}
 
-	if svr.statzToken == "" {
-		spi.SetPrometheusBearerToken(svr.statzToken)
+	listeners := make([]net.Listener, 0, len(svr.listenAddresses))
+	for _, listen := range svr.listenAddresses {
+		lsnr, err := util.MakeListener(listen)
+		if err != nil {
+			for _, opened := range listeners {
+				if closeErr := opened.Close(); closeErr != nil {
+					svr.log.Warnf("HTTP listener rollback: %s", closeErr)
+				}
+			}
+			return fmt.Errorf("cannot start with failed listener %q: %w", listen, err)
+		}
+		listeners = append(listeners, lsnr)
 	}
 
-	var connContext func(context.Context, net.Conn) context.Context
-	if runtime.GOOS != "windows" {
-		connContext = func(ctx context.Context, c net.Conn) context.Context {
-			if tcpCon, ok := c.(*net.TCPConn); ok && tcpCon != nil {
+	spi.SetPrometheusBearerToken(svr.statzToken)
+
+	connections := newHTTPConnections(svr.log)
+	connContext := func(ctx context.Context, c net.Conn) context.Context {
+		if runtime.GOOS != "windows" {
+			if tracked, ok := c.(*trackedHTTPConn); ok {
+				c = tracked.Conn
+			}
+			if tcpCon, ok := c.(*net.TCPConn); ok {
 				tcpCon.SetNoDelay(true)
 				if svr.keepAlive > 0 {
 					tcpCon.SetKeepAlive(true)
@@ -314,39 +354,80 @@ func (svr *httpd) Start() error {
 					tcpCon.SetWriteBuffer(svr.writeBufSize)
 				}
 			}
-			return ctx
 		}
+		return context.WithValue(ctx, httpShutdownContextKey{}, connections.ctx)
 	}
-	svr.httpServer = &http.Server{
-		ConnContext: connContext,
+	httpServer := &http.Server{
+		ConnContext:       connContext,
+		ConnState:         connections.connState,
+		Handler:           connections.handler(svr.Router()),
+		ReadHeaderTimeout: svr.readHeaderTimeout,
+		IdleTimeout:       svr.idleTimeout,
 	}
-	router := svr.Router()
-	svr.httpServer.Handler = router
-
-	for _, listen := range svr.listenAddresses {
-		lsnr, err := util.MakeListener(listen)
-		if err != nil {
-			return fmt.Errorf("cannot start with failed listener, %s", err.Error())
-		}
-		svr.listeners = append(svr.listeners, lsnr)
-		go svr.httpServer.Serve(lsnr)
-		svr.log.Infof("HTTP Listen %s", listen)
+	svr.httpServer = httpServer
+	svr.listeners = listeners
+	svr.connections = connections
+	for i, lsnr := range listeners {
+		go svr.serveHTTP(httpServer, &trackedHTTPListener{Listener: lsnr, connections: connections})
+		svr.log.Infof("HTTP Listen %s", svr.listenAddresses[i])
 	}
 	return nil
 }
 
+func (svr *httpd) serveHTTP(server *http.Server, listener net.Listener) {
+	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		svr.log.Errorf("HTTP listener %s failed: %s", listener.Addr(), err)
+	}
+}
+
 func (svr *httpd) Stop() {
+	svr.lifecycleMu.Lock()
+	defer svr.lifecycleMu.Unlock()
 	if svr.httpServer == nil {
 		return
 	}
 	svr.log.Infof("gracefully stopping server")
-	ctx, cancelFunc := context.WithTimeout(context.Background(), 3*time.Second)
-	svr.httpServer.Shutdown(ctx)
-	cancelFunc()
-	svr.httpServer.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	closed := svr.connections.stop()
+	if err := svr.httpServer.Shutdown(ctx); err != nil {
+		svr.log.Warnf("HTTP graceful shutdown: %s", err)
+	}
+	for _, listener := range svr.listeners {
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			svr.log.Warnf("HTTP listener close: %s", err)
+		}
+	}
+	closeDone := make(chan struct{})
+	go func(server *http.Server) {
+		defer close(closeDone)
+		if err := server.Close(); err != nil {
+			svr.log.Warnf("HTTP server close: %s", err)
+		}
+	}(svr.httpServer)
+	select {
+	case <-closeDone:
+	case <-ctx.Done():
+		svr.log.Warnf("HTTP server close did not finish: %s", ctx.Err())
+	}
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		svr.log.Warnf("HTTP upgraded connections did not close: %s", ctx.Err())
+	}
+	select {
+	case <-svr.connections.idle:
+	case <-ctx.Done():
+		svr.log.Warnf("HTTP handlers did not finish: %s", ctx.Err())
+	}
+	svr.httpServer = nil
+	svr.listeners = nil
+	svr.connections = nil
 }
 
 func (svr *httpd) AdvertiseAddress() string {
+	svr.lifecycleMu.Lock()
+	defer svr.lifecycleMu.Unlock()
 	for _, addr := range svr.listeners {
 		if strAddr := addr.Addr().String(); strAddr == "" {
 			continue
@@ -376,6 +457,7 @@ func (svr *httpd) SetDebugMode(debug bool, filterLatency time.Duration) {
 
 func (svr *httpd) Router() *gin.Engine {
 	r := gin.New()
+	r.ContextWithFallback = true
 	r.Use(RecoveryWithLogging(svr.log))
 	r.Use(HttpLogger("http-log", svr.DebugMode))
 	r.Use(svr.corsHandler())
@@ -488,9 +570,16 @@ func (svr *httpd) Router() *gin.Engine {
 func (svr *httpd) getUserSqlConn(ctx *gin.Context) (*sql.Conn, error) {
 	claim, _ := svr.getJwtClaim(ctx)
 	if claim != nil {
-		return spi.Connect(ctx, claim.Subject)
+		return svr.connectDatabase(ctx.Request.Context(), claim.Subject)
 	}
 	return nil, errors.New("unauthorized db request")
+}
+
+func (svr *httpd) connectDatabase(ctx context.Context, user string) (*sql.Conn, error) {
+	if svr.connectUser != nil {
+		return svr.connectUser(ctx, user)
+	}
+	return spi.Connect(ctx, user)
 }
 
 func (svr *httpd) handleJwtToken(ctx *gin.Context) {
@@ -519,7 +608,7 @@ func (svr *httpd) handleJwtToken(ctx *gin.Context) {
 		tok := h[7:]
 		claim, err = svr.verifyAccessToken(tok)
 		if err != nil {
-			if IsErrTokenExpired(err) && strings.HasSuffix(ctx.Request.URL.Path, "/api/relogin") {
+			if claim != nil && IsErrTokenExpired(err) && strings.HasSuffix(ctx.Request.URL.Path, "/api/relogin") {
 				// jwt has been expired, but the request is for 'relogin'
 				found = true
 				break
@@ -684,7 +773,7 @@ func (svr *httpd) corsHandler() gin.HandlerFunc {
 	return corsHandler
 }
 
-func (svr *httpd) issueAccessTokenUsername(username spi.UserName) (string, string, string, error) {
+func (svr *httpd) issueAccessTokenUsername(username spi.UserName) (string, string, Claim, error) {
 	realUser := username.Login
 	if username.Proxy != "" {
 		realUser = username.Proxy
@@ -692,34 +781,60 @@ func (svr *httpd) issueAccessTokenUsername(username spi.UserName) (string, strin
 	return svr.issueAccessToken(realUser)
 }
 
-func (svr *httpd) issueAccessToken(loginName string) (accessToken string, refreshToken string, refreshTokenId string, err error) {
+func (svr *httpd) issueAccessToken(loginName string) (accessToken string, refreshToken string, refreshClaim Claim, err error) {
+	return svr.issueSessionTokens(loginName, "")
+}
+
+func (svr *httpd) issueSessionTokens(loginName, session string) (accessToken string, refreshToken string, refreshClaim Claim, err error) {
 	claim := NewClaim(loginName)
+	if session == "" {
+		session = jwtSessionPrefix + claim.ID
+	}
+	claim.Audience = append(claim.Audience, session)
 	accessToken, err = SignTokenWithClaim(claim)
 	if err != nil {
 		err = fmt.Errorf("signing at error, %s", err.Error())
 		return
 	}
 
-	refreshClaim := NewClaimForRefresh(claim)
+	refreshClaim = NewClaimForRefresh(claim)
 	refreshToken, err = SignTokenWithClaim(refreshClaim)
 	if err != nil {
 		err = fmt.Errorf("signing rt error, %s", err.Error())
 		return
 	}
-	refreshTokenId = refreshClaim.ID
 	return
 }
 
 func (svr *httpd) verifyAccessToken(token string) (Claim, error) {
 	claim := NewClaimEmpty()
 	ok, err := VerifyTokenWithClaim(token, claim)
-	if err != nil {
+	if err != nil && !isOnlyTokenExpired(err) {
 		return nil, err
+	}
+	if !claim.VerifyAudience(jwtAccessAudience, true) {
+		return nil, errors.New("invalid access token")
+	}
+	if err != nil {
+		return claim, err
 	}
 	if !ok {
 		return nil, nil
 	}
 	return claim, nil
+}
+
+func isOnlyTokenExpired(err error) bool {
+	var validationErr *jwt.ValidationError
+	return errors.As(err, &validationErr) && validationErr.Errors == jwt.ValidationErrorExpired
+}
+
+func refreshTokenSession(claim Claim) (string, bool) {
+	if claim == nil || len(claim.Audience) != 2 || claim.Audience[0] != jwtRefreshAudience ||
+		!strings.HasPrefix(claim.Audience[1], jwtSessionPrefix) || len(claim.Audience[1]) == len(jwtSessionPrefix) {
+		return "", false
+	}
+	return claim.Audience[1], true
 }
 
 func IsErrTokenExpired(err error) bool {
@@ -857,7 +972,7 @@ func (svr *httpd) handleLogin(ctx *gin.Context) {
 		return
 	}
 
-	accessToken, refreshToken, refreshTokenId, err := svr.issueAccessTokenUsername(username)
+	accessToken, refreshToken, refreshClaim, err := svr.issueAccessTokenUsername(username)
 	if err != nil {
 		rsp.Reason = err.Error()
 		rsp.Elapse = time.Since(tick).String()
@@ -865,8 +980,8 @@ func (svr *httpd) handleLogin(ctx *gin.Context) {
 		return
 	}
 
-	// store refresh token
-	svr.jwtCache.SetRefreshToken(refreshTokenId, refreshToken)
+	// Key by login session so logout also revokes a concurrently rotated token.
+	svr.jwtCache.SetRefreshTokenUntil(refreshClaim.Audience[1], refreshToken, refreshClaim.ExpiresAt.Time)
 
 	rsp.Success = true
 	rsp.Reason = "success"
@@ -910,37 +1025,15 @@ func (svr *httpd) handleReLogin(ctx *gin.Context) {
 		ctx.JSON(http.StatusUnauthorized, rsp)
 		return
 	}
-	if !verified {
+	session, validPurpose := refreshTokenSession(refreshClaim)
+	if !verified || !validPurpose {
 		rsp.Reason = "not verified refresh token"
 		rsp.Elapse = time.Since(tick).String()
 		ctx.JSON(http.StatusUnauthorized, rsp)
 		return
 	}
 
-	// Comparing with stored refresh token.
-	// load refresh token from cached table by claim.ID
-	storedToken, ok := svr.jwtCache.GetRefreshToken(refreshClaim.ID)
-	if !ok {
-		rsp.Reason = "refresh token not found"
-		rsp.Elapse = time.Since(tick).String()
-		ctx.JSON(http.StatusUnauthorized, rsp)
-		return
-	}
-	if req.RefreshToken != storedToken {
-		rsp.Reason = "invalid refresh token"
-		rsp.Elapse = time.Since(tick).String()
-		ctx.JSON(http.StatusUnauthorized, rsp)
-		return
-	}
-
-	// Re-issue access token when stored refresh token is matched with requested refresh token
-
-	/// Note:
-	///   In the process of renewing a new accessToken with refreshToken,
-	///   refreshToken itself has two options to renew or not to renew.
-	///     1) If you renew it like here, the user does not have to log in with ID/PW again even if they continue to use the system.
-	///     2) If you do not renew it, you have to log in with ID/PW every time the refreshToken expires.
-	accessToken, refreshToken, refreshTokenId, err := svr.issueAccessToken(refreshClaim.Subject)
+	accessToken, refreshToken, newRefreshClaim, err := svr.issueSessionTokens(refreshClaim.Subject, session)
 	if err != nil {
 		rsp.Reason = err.Error()
 		rsp.Elapse = time.Since(tick).String()
@@ -948,8 +1041,12 @@ func (svr *httpd) handleReLogin(ctx *gin.Context) {
 		return
 	}
 
-	// store re-issued refresh token
-	svr.jwtCache.SetRefreshToken(refreshTokenId, refreshToken)
+	if !svr.jwtCache.ReplaceRefreshToken(session, req.RefreshToken, session, refreshToken, newRefreshClaim.ExpiresAt.Time) {
+		rsp.Reason = "invalid or expired refresh token"
+		rsp.Elapse = time.Since(tick).String()
+		ctx.JSON(http.StatusUnauthorized, rsp)
+		return
+	}
 
 	rsp.Success, rsp.Reason = true, "success"
 	rsp.AccessToken = accessToken
@@ -987,10 +1084,15 @@ func (svr *httpd) handleLogout(ctx *gin.Context) {
 	}
 
 	refreshClaim := NewClaimEmpty()
-	_, err = VerifyTokenWithClaim(req.RefreshToken, refreshClaim)
-	if err == nil && len(refreshClaim.ID) > 0 {
-		// delete stored refresh token by claim.ID
-		svr.jwtCache.RemoveRefreshToken(refreshClaim.ID)
+	verified, err := VerifyTokenWithClaim(req.RefreshToken, refreshClaim)
+	session, validPurpose := refreshTokenSession(refreshClaim)
+	if validPurpose && err != nil && isOnlyTokenExpired(err) {
+		accessClaim, ok := svr.getJwtClaim(ctx)
+		verified = ok && accessClaim != nil && accessClaim.Valid() == nil &&
+			accessClaim.Subject == refreshClaim.Subject && accessClaim.VerifyAudience(session, true)
+	}
+	if validPurpose && verified {
+		svr.jwtCache.RemoveRefreshToken(session)
 	}
 
 	rsp.Success, rsp.Reason = true, "success"
@@ -1334,7 +1436,13 @@ func (svr *httpd) handleTermData(ctx *gin.Context) {
 		termLoginName = "sys as " + low
 	}
 
-	term, err := NewWebTerm(termAddress, userShell, termLoginName)
+	termCtx, cancelTerm := context.WithCancel(ctx.Request.Context())
+	defer cancelTerm()
+	if shutdownCtx, ok := ctx.Request.Context().Value(httpShutdownContextKey{}).(context.Context); ok {
+		stopCancel := context.AfterFunc(shutdownCtx, cancelTerm)
+		defer stopCancel()
+	}
+	term, err := newWebTerm(termCtx, termAddress, userShell, termLoginName)
 	if err != nil {
 		svr.log.Warnf("term conn %s", err.Error())
 		ctx.String(http.StatusBadGateway, err.Error())
@@ -1347,115 +1455,203 @@ func (svr *httpd) handleTermData(ctx *gin.Context) {
 	defer func() {
 		svr.log.Debugf("term %s unregister %s", termKey, termAddress)
 		terminals.Unregister(termKey)
-		if term != nil {
-			term.Close()
-		}
-	}()
-
-	onceCloseMessage := sync.Once{}
-
-	go func() {
-		defer func() {
-			if e := recover(); e != nil {
-				svr.log.Errorf("term %s recover %s", termKey, e)
-			}
-		}()
-		b := [termBuffSize]byte{}
-		for {
-			n, err := term.Stdout.Read(b[:])
-			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("\r\nError: %s\r\n", err.Error())))
-					conn.WriteControl(websocket.CloseMessage, []byte{}, time.Now().Add(200*time.Millisecond))
-					svr.log.Errorf("term %s error %s", termKey, err.Error())
-				} else {
-					onceCloseMessage.Do(func() {
-						conn.WriteMessage(websocket.TextMessage, []byte("\r\nclosed.\r\n"))
-						conn.WriteControl(websocket.CloseMessage, []byte{}, time.Now().Add(200*time.Millisecond))
-					})
-				}
-				return
-			}
-			if n == 0 {
-				continue
-			}
-			conn.WriteMessage(websocket.BinaryMessage, b[:n])
-		}
-	}()
-
-	go func() {
-		defer func() {
-			if e := recover(); e != nil {
-				svr.log.Errorf("term %s recover %s", termKey, e)
-			}
-		}()
-		b := [termBuffSize]byte{}
-		for {
-			n, err := term.Stderr.Read(b[:])
-			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("\r\nError: %s\r\n", err.Error())))
-					conn.WriteControl(websocket.CloseMessage, []byte{}, time.Now().Add(200*time.Millisecond))
-					svr.log.Errorf("term %s error %s", termKey, err.Error())
-				} else {
-					onceCloseMessage.Do(func() {
-						conn.WriteMessage(websocket.TextMessage|websocket.CloseMessage, []byte("\r\nclosed.\r\n"))
-						conn.WriteControl(websocket.CloseMessage, []byte{}, time.Now().Add(200*time.Millisecond))
-					})
-				}
-				return
-			}
-			if n == 0 {
-				continue
-			}
-			conn.WriteMessage(websocket.BinaryMessage, b[:n])
-		}
+		term.Close()
 	}()
 
 	ticker := time.NewTicker(30 * time.Second)
-	tickerStop := make(chan bool, 1)
+	tickerStop := make(chan struct{})
+	tickerDone := make(chan struct{})
 	defer func() {
 		ticker.Stop()
-		tickerStop <- true
 		close(tickerStop)
+		<-tickerDone
 	}()
 
 	go func() {
+		defer close(tickerDone)
 		for {
 			select {
 			case <-ticker.C:
-				term.session.SendRequest("no-op", false, []byte{})
+				if _, err := term.session.SendRequest("no-op", false, []byte{}); err != nil {
+					svr.log.Debugf("term %s keepalive: %s", termKey, err.Error())
+					return
+				}
 			case <-tickerStop:
 				return
 			}
 		}
 	}()
 
+	interruptTerm := func() {
+		// Interrupt blocked SSH reads and writes before closing the session's stdin.
+		if err := term.conn.Close(); err != nil {
+			svr.log.Debugf("term %s ssh close: %s", termKey, err.Error())
+		}
+	}
+	svr.serveWebTerm(conn, term.Stdout, term.Stderr, term.Stdin, interruptTerm, termKey, termIdleTimeout)
+}
+
+type webTermWriter struct {
+	conn   *websocket.Conn
+	mu     sync.Mutex
+	closed bool
+}
+
+func (w *webTermWriter) write(messageType int, message []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return websocket.ErrCloseSent
+	}
+	if err := w.conn.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		return err
+	}
+	return w.conn.WriteMessage(messageType, message)
+}
+
+func (w *webTermWriter) finish(message string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	err := w.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	if err == nil {
+		err = w.conn.WriteMessage(websocket.TextMessage, []byte(message))
+	}
+	closeErr := w.conn.WriteControl(websocket.CloseMessage, nil, time.Now().Add(200*time.Millisecond))
+	return errors.Join(err, closeErr)
+}
+
+func (svr *httpd) serveWebTerm(conn *websocket.Conn, stdout, stderr io.Reader, stdin io.Writer, interruptTerm func(), termKey string, idleTimeout time.Duration) {
+	writer := &webTermWriter{conn: conn}
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			close(done)
+			if err := conn.Close(); err != nil {
+				svr.log.Debugf("term %s websocket close: %s", termKey, err.Error())
+			}
+			interruptTerm()
+		})
+	}
+	stopped := func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+	finish := func(message string) {
+		if err := writer.finish(message); err != nil && !stopped() {
+			svr.log.Errorf("term %s websocket close message: %s", termKey, err.Error())
+		}
+		stop()
+	}
+
+	var output sync.WaitGroup
+	output.Add(2)
+	pump := func(reader io.Reader) {
+		defer output.Done()
+		defer func() {
+			if e := recover(); e != nil {
+				svr.log.Errorf("term %s recover %v", termKey, e)
+				stop()
+			}
+		}()
+		var b [termBuffSize]byte
+		for {
+			n, err := reader.Read(b[:])
+			if n > 0 {
+				if writeErr := writer.write(websocket.BinaryMessage, b[:n]); writeErr != nil {
+					if !stopped() {
+						svr.log.Errorf("term %s websocket write: %s", termKey, writeErr.Error())
+					}
+					stop()
+					return
+				}
+			}
+			if err != nil {
+				if !errors.Is(err, io.EOF) && !stopped() {
+					svr.log.Errorf("term %s error %s", termKey, err.Error())
+					finish(fmt.Sprintf("\r\nError: %s\r\n", err.Error()))
+				}
+				return
+			}
+		}
+	}
+	go pump(stdout)
+	go pump(stderr)
+	outputDone := make(chan struct{})
+	go func() {
+		defer close(outputDone)
+		output.Wait()
+		if !stopped() {
+			finish("\r\nclosed.\r\n")
+		}
+	}()
+
+	input := make(chan []byte, 1)
+	inputDone := make(chan struct{})
+	go func() {
+		defer close(inputDone)
+		for {
+			select {
+			case message := <-input:
+				n, err := stdin.Write(message)
+				if err == nil && n != len(message) {
+					err = io.ErrShortWrite
+				}
+				if err != nil {
+					if !errors.Is(err, io.EOF) && !stopped() {
+						svr.log.Errorf("%s term error %T %s", termKey, err, err.Error())
+						finish(fmt.Sprintf("\r\nError: %s\r\n", err.Error()))
+					} else {
+						stop()
+					}
+					return
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+
+readLoop:
 	for {
-		if termIdleTimeout > 0 {
-			conn.SetReadDeadline(time.Now().Add(termIdleTimeout))
+		if idleTimeout > 0 {
+			if err := conn.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
+				svr.log.Errorf("term %s websocket read deadline: %s", termKey, err.Error())
+				break
+			}
 		}
 		_, message, err := conn.ReadMessage()
 		if err != nil {
 			if closeErr, ok := err.(*websocket.CloseError); ok {
 				svr.log.Debugf("term %s closed by websocket %d %s", termKey, closeErr.Code, closeErr.Text)
-			} else if !errors.Is(err, io.EOF) {
+			} else if !errors.Is(err, io.EOF) && !stopped() {
 				svr.log.Errorf("term %s error %T %s", termKey, err, err.Error())
 			}
-			conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("\r\nconnection closed. %s\r\n", err.Error())))
-			conn.WriteControl(websocket.CloseMessage, []byte{}, time.Now().Add(200*time.Millisecond))
-			return
+			break
 		}
-		_, err = term.Stdin.Write(message)
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("\r\nError: %s\r\n", err.Error())))
-				conn.WriteControl(websocket.CloseMessage, []byte{}, time.Now().Add(200*time.Millisecond))
-				svr.log.Errorf("%s term error %T %s", termKey, err, err.Error())
-			}
-			return
+		timer := time.NewTimer(30 * time.Second)
+		select {
+		case input <- message:
+			timer.Stop()
+		case <-done:
+			timer.Stop()
+			break readLoop
+		case <-timer.C:
+			svr.log.Errorf("term %s input blocked", termKey)
+			break readLoop
 		}
 	}
+	stop()
+	<-outputDone
+	<-inputDone
 }
 
 func (svr *httpd) handleTermWindowSize(ctx *gin.Context) {
@@ -1538,6 +1734,10 @@ type WebTerm struct {
 }
 
 func NewWebTerm(hostPort string, userShell string, user string) (*WebTerm, error) {
+	return newWebTerm(context.Background(), hostPort, userShell, user)
+}
+
+func newWebTerm(ctx context.Context, hostPort string, userShell string, user string) (*WebTerm, error) {
 	var loginString string
 	if len(userShell) > 0 {
 		loginString = fmt.Sprintf("%s:%s", user, userShell)
@@ -1549,7 +1749,13 @@ func NewWebTerm(hostPort string, userShell string, user string) (*WebTerm, error
 	if err != nil {
 		return nil, fmt.Errorf("NewTerm signer, %s", err.Error())
 	}
-	conn, err := ssh.Dial("tcp", hostPort, &ssh.ClientConfig{
+	rawConn, err := (&net.Dialer{}).DialContext(ctx, "tcp", hostPort)
+	if err != nil {
+		return nil, fmt.Errorf("NewTerm dial, %s", err.Error())
+	}
+	stopCancel := context.AfterFunc(ctx, func() { rawConn.Close() })
+	defer stopCancel()
+	clientConn, chans, reqs, err := ssh.NewClientConn(rawConn, hostPort, &ssh.ClientConfig{
 		User: loginString,
 		Auth: []ssh.AuthMethod{
 			ssh.PublicKeys(signer),
@@ -1557,13 +1763,20 @@ func NewWebTerm(hostPort string, userShell string, user string) (*WebTerm, error
 		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error { return nil },
 	})
 	if err != nil {
+		rawConn.Close()
 		return nil, fmt.Errorf("NewTerm dial, %s", err.Error())
 	}
+	conn := ssh.NewClient(clientConn, chans, reqs)
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			conn.Close()
+		}
+	}()
 
 	// Creating a session from the connection
 	session, err := conn.NewSession()
 	if err != nil {
-		conn.Close()
 		return nil, fmt.Errorf("NewTerm new session, %s", err.Error())
 	}
 	term := &WebTerm{
@@ -1606,6 +1819,10 @@ func NewWebTerm(hostPort string, userShell string, user string) (*WebTerm, error
 		return nil, fmt.Errorf("NewTerm shell, %s", err.Error())
 	}
 
+	if !stopCancel() {
+		return nil, fmt.Errorf("NewTerm canceled: %w", ctx.Err())
+	}
+	succeeded = true
 	return term, nil
 }
 
@@ -2176,14 +2393,7 @@ func (svr *httpd) handleFiles(ctx *gin.Context) {
 		}
 	case http.MethodPost:
 		if isFsFile(path) {
-			content, err := io.ReadAll(ctx.Request.Body)
-			if err != nil {
-				rsp.Reason = err.Error()
-				rsp.Elapse = time.Since(tick).String()
-				ctx.JSON(http.StatusInternalServerError, rsp)
-				return
-			}
-			err = svr.serverFs.Set(path, content)
+			err := svr.serverFs.SetStream(path, ctx.Request.Body)
 			if err == nil {
 				rsp.Success, rsp.Reason = true, "success"
 				rsp.Elapse = time.Since(tick).String()
@@ -2486,6 +2696,14 @@ var dbRpcAllowedMethods = map[string]bool{
 	"token.delete":        true,
 }
 
+type httpRPCRequestKey struct{}
+
+type httpRPCRequest struct {
+	remoteIP      string
+	jwtUser       string
+	authenticated bool
+}
+
 // handleDbRpc is the API-token authenticated counterpart of handleHttpRpc,
 // restricted to dbRpcAllowedMethods so it cannot be used to reach the
 // administrative RPC surface (proxy/sshkey management, server info, etc.).
@@ -2520,7 +2738,12 @@ func (svr *httpd) handleRpcCore(ctx *gin.Context, allowedMethods map[string]bool
 	// resolveExecUser covers both API-token (dbGroup) and JWT (webGroup) callers,
 	// so shell.*/bridge.*/timer.*/subscriber.*/token.* ownership checks
 	// (modelUserScopeFromContext) scope to the caller regardless of auth method.
-	rpcCtx := context.Context(ctx)
+	requestInfo := httpRPCRequest{remoteIP: ctx.RemoteIP()}
+	if claim, ok := svr.getJwtClaim(ctx); ok && claim != nil {
+		requestInfo.jwtUser = claim.Subject
+		requestInfo.authenticated = true
+	}
+	rpcCtx := context.WithValue(ctx.Request.Context(), httpRPCRequestKey{}, requestInfo)
 	if execUser, errReason := svr.resolveExecUser(ctx); errReason == "" && execUser != "" {
 		rpcCtx = contextWithModelUser(rpcCtx, execUser)
 	}
@@ -2529,7 +2752,6 @@ func (svr *httpd) handleRpcCore(ctx *gin.Context, allowedMethods map[string]bool
 		case paramType == ginContextType:
 			return reflect.ValueOf(ctx), true
 		case paramType == contextType:
-			// Pass gin.Context as context.Context to preserve requester information.
 			return reflect.ValueOf(rpcCtx), true
 		default:
 			return reflect.Value{}, false

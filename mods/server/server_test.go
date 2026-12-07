@@ -22,7 +22,6 @@ import (
 	"time"
 
 	client "github.com/machbase/neo-client/v2"
-	"github.com/machbase/neo-server/v8/booter"
 	"github.com/machbase/neo-server/v8/jsh/engine"
 	"github.com/machbase/neo-server/v8/jsh/service"
 	"github.com/machbase/neo-server/v8/mods/logging"
@@ -52,9 +51,12 @@ var shellPort = 15622
 var shellArgs = []string{}
 
 func TestMain(m *testing.M) {
-	if os.Getenv("GO_WANT_DO_RESTORE_HELPER") == "1" {
+	if os.Getenv("GO_WANT_DO_RESTORE_HELPER") == "1" ||
+		(runtime.GOOS == "windows" && len(os.Args) > 1 && os.Args[1] == "-test.run=^TestWindowsSCMHelper$") {
 		os.Exit(m.Run())
 	}
+	serverAfterStartC = make(chan struct{})
+	serverBeforeStopC = make(chan struct{})
 
 	// get project root based current test case file path
 	_, filename, _, ok := runtime.Caller(0)
@@ -117,11 +119,10 @@ func TestMain(m *testing.M) {
 		})
 	}()
 	<-serverAfterStartC
-	if b := booter.GetInstance("machbase.com/neo-server"); b != nil {
-		server = b.(*Server)
-	} else {
-		panic("failed to get server instance from booter")
+	if lastStartedServer == nil {
+		panic("server instance was not captured during startup")
 	}
+	server = lastStartedServer
 
 	binExecutable = binPath
 	httpServer = server.httpd
@@ -241,7 +242,7 @@ func TestMain(m *testing.M) {
 	exitCode := m.Run()
 
 	// cleanup
-	booter.NotifySignal()
+	server.requestShutdown()
 	<-serverBeforeStopC
 	if testTmpDir != filepath.Join(projRootDir, "tmp") {
 		if err := os.RemoveAll(testTmpDir); err != nil {
@@ -1053,7 +1054,9 @@ scrape_configs:
 	// in statzAllowed so the allowDebug middleware permits scrape requests.
 	// On Linux with host network mode, source IP is 127.0.0.1 and always allowed.
 	if runtime.GOOS != "linux" {
-		for _, nw := range prom.Container.NetworkSettings.Networks {
+		settings := prom.Container().NetworkSettings
+		require.NotNil(t, settings, "prometheus container has no network settings")
+		for _, nw := range settings.Networks {
 			if nw != nil && nw.IPAddress.IsValid() {
 				httpServer.statzAllowed = append(httpServer.statzAllowed, nw.IPAddress.String())
 				break
@@ -1157,8 +1160,10 @@ scrape_configs:
 		return nil
 	})
 	if err != nil {
-		if logs, logErr := prom.Logs(t.Context()); logErr == nil {
-			t.Logf("prometheus logs:\n%s", logs)
+		if stdout, stderr, logErr := prom.Logs(t.Context()); logErr == nil {
+			t.Logf("prometheus stdout:\n%s\nprometheus stderr:\n%s", stdout, stderr)
+		} else {
+			t.Logf("failed to retrieve prometheus logs: %v", logErr)
 		}
 	}
 	require.NoError(t, err)
@@ -2333,11 +2338,8 @@ func (c *coverageConn) Explain(ctx context.Context, sqlText string, full bool) (
 
 func coverageRunningServer(t *testing.T) *Server {
 	t.Helper()
-	b := booter.GetInstance("machbase.com/neo-server")
-	require.NotNil(t, b)
-	svr, ok := b.(*Server)
-	require.True(t, ok)
-	return svr
+	require.NotNil(t, lastStartedServer)
+	return lastStartedServer
 }
 
 func TestServerCoverage_ScheduleWrappers(t *testing.T) {
@@ -2685,12 +2687,6 @@ func TestServerCoverage_StartServerFileSystemConflict(t *testing.T) {
 }
 
 func TestServerCoverage_PrepareDirectoriesAndPorts(t *testing.T) {
-	oldHeadless := Headless
-	Headless = false
-	t.Cleanup(func() {
-		Headless = oldHeadless
-	})
-
 	home := filepath.Join(t.TempDir(), "machbase_home")
 	pref := filepath.Join(t.TempDir(), "pref")
 

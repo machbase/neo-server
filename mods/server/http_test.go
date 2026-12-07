@@ -1,13 +1,17 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
 	"io/fs"
@@ -17,6 +21,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -26,7 +31,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -36,12 +43,15 @@ import (
 	"github.com/machbase/neo-server/v8/jsh/service"
 	"github.com/machbase/neo-server/v8/mods/eventbus"
 	"github.com/machbase/neo-server/v8/mods/logging"
+	"github.com/machbase/neo-server/v8/mods/tql"
 	"github.com/machbase/neo-server/v8/mods/util"
+	"github.com/machbase/neo-server/v8/mods/util/metric"
 	"github.com/machbase/neo-server/v8/spi"
 	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"golang.org/x/crypto/ssh"
 )
 
 // BenchmarkHandleQuery benchmarks the /db/query handler directly, excluding HTTP client and transport overhead.
@@ -616,6 +626,174 @@ func TestIsErrTokenExpired(t *testing.T) {
 
 	// not expired
 	require.False(t, IsErrTokenExpired(fmt.Errorf("other error")))
+}
+
+func TestJwtTokenPurposeAndRotation(t *testing.T) {
+	withTestJwtConfig(t, &JwtConfig{AtDuration: time.Minute, RtDuration: time.Hour, Secret: "test-purpose-secret"})
+	svr := &httpd{jwtCache: NewJwtCache()}
+	access, refresh, refreshClaim, err := svr.issueAccessToken("sys")
+	require.NoError(t, err)
+	svr.jwtCache.SetRefreshTokenUntil(refreshClaim.Audience[1], refresh, refreshClaim.ExpiresAt.Time)
+
+	router := gin.New()
+	router.GET("/web/api/term/:term_id/data", svr.handleTermData)
+	router.GET("/web/api/console/:console_id/data", svr.handleConsoleData)
+	web := router.Group("/web/api", svr.handleJwtToken)
+	web.GET("/protected", func(ctx *gin.Context) { ctx.Status(http.StatusNoContent) })
+	web.POST("/relogin", svr.handleReLogin)
+	web.POST("/logout", svr.handleLogout)
+
+	request := func(method, path, bearer, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	require.Equal(t, http.StatusNoContent, request(http.MethodGet, "/web/api/protected", access, "").Code)
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodGet, "/web/api/protected", refresh, "").Code)
+	for _, path := range []string{"/web/api/term/1/data?token=", "/web/api/console/1/data?token="} {
+		require.Equal(t, http.StatusUnauthorized, request(http.MethodGet, path+url.QueryEscape(refresh), access, "").Code)
+	}
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/web/api/relogin", access, `{"refreshToken":"`+access+`"}`).Code)
+	legacy := NewClaim("sys")
+	legacy.Audience = nil
+	legacyToken, err := SignTokenWithClaim(legacy)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodGet, "/web/api/protected", legacyToken, "").Code)
+
+	expired := NewClaim("sys")
+	expired.ExpiresAt = jwt.NewNumericDate(time.Now().Add(-time.Minute))
+	expiredAccess, err := SignTokenWithClaim(expired)
+	require.NoError(t, err)
+	expiredRefresh := NewClaimForRefresh(expired)
+	expiredRefresh.ExpiresAt = expired.ExpiresAt
+	expiredRefreshToken, err := SignTokenWithClaim(expiredRefresh)
+	require.NoError(t, err)
+	body := `{"refreshToken":"` + refresh + `"}`
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/web/api/relogin", expiredRefreshToken, body).Code)
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/web/api/relogin", access, `{"refreshToken":"`+expiredRefreshToken+`"}`).Code)
+	expired.NotBefore = jwt.NewNumericDate(time.Now().Add(time.Hour))
+	notYetValid, err := SignTokenWithClaim(expired)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/web/api/relogin", notYetValid, body).Code)
+	parts := strings.Split(expiredAccess, ".")
+	parts[2] = strings.Repeat("a", len(parts[2]))
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/web/api/relogin", strings.Join(parts, "."), body).Code)
+
+	const attempts = 8
+	results := make(chan *httptest.ResponseRecorder, attempts)
+	var wg sync.WaitGroup
+	for range attempts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results <- request(http.MethodPost, "/web/api/relogin", expiredAccess, body)
+		}()
+	}
+	wg.Wait()
+	close(results)
+	var rotated ReLoginRsp
+	successes := 0
+	for result := range results {
+		if result.Code == http.StatusOK {
+			successes++
+			require.NoError(t, json.Unmarshal(result.Body.Bytes(), &rotated))
+		} else {
+			require.Equal(t, http.StatusUnauthorized, result.Code)
+		}
+	}
+	require.Equal(t, 1, successes)
+	require.NotEmpty(t, rotated.RefreshToken)
+	newClaim := NewClaimEmpty()
+	verified, err := VerifyTokenWithClaim(rotated.RefreshToken, newClaim)
+	require.NoError(t, err)
+	require.True(t, verified)
+	require.Equal(t, refreshClaim.Audience[1], newClaim.Audience[1])
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/web/api/relogin", access, body).Code)
+	rotatedBody := `{"refreshToken":"` + rotated.RefreshToken + `"}`
+	require.Equal(t, http.StatusOK, request(http.MethodPost, "/web/api/logout", rotated.AccessToken, rotatedBody).Code)
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "/web/api/relogin", rotated.AccessToken, rotatedBody).Code)
+	require.Equal(t, http.StatusNoContent, request(http.MethodGet, "/web/api/protected", rotated.AccessToken, "").Code)
+}
+
+func TestJwtLogoutRevokesRotatedSession(t *testing.T) {
+	withTestJwtConfig(t, &JwtConfig{AtDuration: time.Minute, RtDuration: time.Hour, Secret: "test-logout-secret"})
+	svr := &httpd{jwtCache: NewJwtCache()}
+	router := gin.New()
+	web := router.Group("/web/api", svr.handleJwtToken)
+	web.POST("/relogin", svr.handleReLogin)
+	web.POST("/logout", svr.handleLogout)
+
+	issue := func() (string, string, Claim) {
+		access, refresh, claim, err := svr.issueAccessToken("sys")
+		require.NoError(t, err)
+		svr.jwtCache.SetRefreshTokenUntil(claim.Audience[1], refresh, claim.ExpiresAt.Time)
+		return access, refresh, claim
+	}
+	request := func(path, access, refresh string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"refreshToken":%q}`, refresh)
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+access)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	access, refresh, claim := issue()
+	otherAccess, otherRefresh, _ := issue()
+	rotated := request("/web/api/relogin", access, refresh)
+	require.Equal(t, http.StatusOK, rotated.Code, rotated.Body.String())
+	var rsp ReLoginRsp
+	require.NoError(t, json.Unmarshal(rotated.Body.Bytes(), &rsp))
+	require.Equal(t, http.StatusOK, request("/web/api/logout", access, refresh).Code)
+	require.Equal(t, http.StatusUnauthorized, request("/web/api/relogin", rsp.AccessToken, rsp.RefreshToken).Code)
+	require.Equal(t, http.StatusOK, request("/web/api/relogin", otherAccess, otherRefresh).Code)
+
+	access, refresh, claim = issue()
+	rotated = request("/web/api/relogin", access, refresh)
+	require.Equal(t, http.StatusOK, rotated.Code, rotated.Body.String())
+	require.NoError(t, json.Unmarshal(rotated.Body.Bytes(), &rsp))
+	claim.ExpiresAt = jwt.NewNumericDate(time.Now().Add(-time.Minute))
+	expired, err := SignTokenWithClaim(claim)
+	require.NoError(t, err)
+	forged, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claim).SignedString([]byte("different-secret"))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, request("/web/api/logout", access, forged).Code)
+	require.Equal(t, http.StatusOK, request("/web/api/logout", otherAccess, expired).Code)
+	rotated = request("/web/api/relogin", rsp.AccessToken, rsp.RefreshToken)
+	require.Equal(t, http.StatusOK, rotated.Code, rotated.Body.String())
+	require.NoError(t, json.Unmarshal(rotated.Body.Bytes(), &rsp))
+	require.Equal(t, http.StatusOK, request("/web/api/logout", access, expired).Code)
+	require.Equal(t, http.StatusUnauthorized, request("/web/api/relogin", rsp.AccessToken, rsp.RefreshToken).Code)
+
+	access, refresh, _ = issue()
+	require.Equal(t, http.StatusOK, request("/web/api/logout", access, refresh).Code)
+	require.Equal(t, http.StatusUnauthorized, request("/web/api/relogin", access, refresh).Code)
+
+	for range 32 {
+		access, refresh, claim := issue()
+		start := make(chan struct{})
+		refreshResult := make(chan *httptest.ResponseRecorder, 1)
+		logoutResult := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			<-start
+			refreshResult <- request("/web/api/relogin", access, refresh)
+		}()
+		go func() {
+			<-start
+			logoutResult <- request("/web/api/logout", access, refresh)
+		}()
+		close(start)
+		refreshResponse, logoutResponse := <-refreshResult, <-logoutResult
+		require.Contains(t, []int{http.StatusOK, http.StatusUnauthorized}, refreshResponse.Code)
+		require.Equal(t, http.StatusOK, logoutResponse.Code)
+		_, found := svr.jwtCache.GetRefreshToken(claim.Audience[1])
+		require.False(t, found)
+	}
 }
 
 func TestMaskLogQueryToken(t *testing.T) {
@@ -2326,6 +2504,122 @@ func TestHandleFiles(t *testing.T) {
 	})
 }
 
+func TestHandleFilesStreaming(t *testing.T) {
+	svr := newTestHTTPServer(t)
+	router := gin.New()
+	router.POST("/web/api/files/*path", svr.handleFiles)
+	router.POST("/db/files/*path", svr.handleFiles)
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	for _, endpoint := range []string{"/web/api/files", "/db/files"} {
+		t.Run(endpoint, func(t *testing.T) {
+			path := "/stream.txt"
+			require.NoError(t, svr.serverFs.Set(path, []byte("old content")))
+			reader, writer := io.Pipe()
+			defer writer.Close()
+			type response struct {
+				status int
+				body   string
+				err    error
+			}
+			done := make(chan response, 1)
+			go func() {
+				rsp, err := http.Post(server.URL+endpoint+path, "text/plain", reader)
+				if err != nil {
+					done <- response{err: err}
+					return
+				}
+				defer rsp.Body.Close()
+				body, err := io.ReadAll(rsp.Body)
+				done <- response{status: rsp.StatusCode, body: string(body), err: err}
+			}()
+			_, err := io.WriteString(writer, "first")
+			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				file, err := svr.serverFs.OpenFile(path)
+				if err != nil {
+					return false
+				}
+				defer file.Close()
+				data, err := io.ReadAll(file)
+				return err == nil && string(data) == "first"
+			}, 3*time.Second, 10*time.Millisecond)
+			_, err = io.WriteString(writer, " second")
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+			rsp := <-done
+			require.NoError(t, rsp.err)
+			require.Equal(t, http.StatusOK, rsp.status, rsp.body)
+			file, err := svr.serverFs.OpenFile(path)
+			require.NoError(t, err)
+			defer file.Close()
+			data, err := io.ReadAll(file)
+			require.NoError(t, err)
+			require.Equal(t, "first second", string(data))
+		})
+	}
+}
+
+func TestHandleFilesStreamingReadFailure(t *testing.T) {
+	svr := newTestHTTPServer(t)
+	require.NoError(t, svr.serverFs.Set("/failure.txt", []byte("old content")))
+	writer := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(writer)
+	body := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(errors.New("stream interrupted")))
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/web/api/files/failure.txt", body)
+	ctx.Params = gin.Params{{Key: "path", Value: "/failure.txt"}}
+	svr.handleFiles(ctx)
+
+	require.Equal(t, http.StatusInternalServerError, writer.Code)
+	require.Contains(t, writer.Body.String(), "stream interrupted")
+	file, err := svr.serverFs.OpenFile("/failure.txt")
+	require.NoError(t, err)
+	defer file.Close()
+	data, err := io.ReadAll(file)
+	require.NoError(t, err)
+	require.Equal(t, "partial", string(data))
+}
+
+func TestHandleFilesStreamingClientCancellation(t *testing.T) {
+	svr := newTestHTTPServer(t)
+	require.NoError(t, svr.serverFs.Set("/cancel.txt", []byte("old content")))
+	handled := make(chan struct{})
+	router := gin.New()
+	router.POST("/web/api/files/*path", func(ctx *gin.Context) {
+		defer close(handled)
+		svr.handleFiles(ctx)
+	})
+	server := httptest.NewServer(router)
+	defer server.Close()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = io.WriteString(conn, "POST /web/api/files/cancel.txt HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n7\r\npartial\r\n")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		file, err := svr.serverFs.OpenFile("/cancel.txt")
+		if err != nil {
+			return false
+		}
+		defer file.Close()
+		data, err := io.ReadAll(file)
+		return err == nil && string(data) == "partial"
+	}, 3*time.Second, 10*time.Millisecond)
+	require.NoError(t, conn.Close())
+	select {
+	case <-handled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("file handler did not stop")
+	}
+	file, err := svr.serverFs.OpenFile("/cancel.txt")
+	require.NoError(t, err)
+	defer file.Close()
+	data, err := io.ReadAll(file)
+	require.NoError(t, err)
+	require.Equal(t, "partial", string(data))
+}
+
 // The file API serves editor content, so conditional requests must not hide
 // a file saved within the same second as the previous response.
 func TestHandleFilesGetIgnoresConditionalRequest(t *testing.T) {
@@ -2661,6 +2955,498 @@ func newTestWebsocketPair(t *testing.T) (*websocket.Conn, *websocket.Conn) {
 	})
 
 	return clientConn, serverConn
+}
+
+type webTermResultReader struct {
+	data []byte
+	err  error
+}
+
+func (r *webTermResultReader) Read(p []byte) (int, error) {
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) > 0 {
+		return n, nil
+	}
+	return n, r.err
+}
+
+type webTermBlockedInput struct {
+	started chan struct{}
+	closed  chan struct{}
+}
+
+type webTermFailingInput struct {
+	err error
+}
+
+type webTermObservedInput struct {
+	io.Writer
+	started chan struct{}
+	done    chan struct{}
+}
+
+func (w *webTermObservedInput) Write(p []byte) (int, error) {
+	close(w.started)
+	defer close(w.done)
+	return w.Writer.Write(p)
+}
+
+func (w webTermFailingInput) Write(p []byte) (int, error) {
+	return 0, w.err
+}
+
+func (w *webTermBlockedInput) Write(p []byte) (int, error) {
+	close(w.started)
+	<-w.closed
+	return 0, io.ErrClosedPipe
+}
+
+func waitWebTerm(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("terminal did not stop")
+	}
+}
+
+func TestServeWebTermOutput(t *testing.T) {
+	for _, first := range []string{"stdout", "stderr"} {
+		t.Run(first, func(t *testing.T) {
+			client, server := newTestWebsocketPair(t)
+			remaining, sendRemaining := io.Pipe()
+			t.Cleanup(func() { remaining.Close(); sendRemaining.Close() })
+			initial := &webTermResultReader{data: []byte("first"), err: io.EOF}
+			var stdout, stderr io.Reader = initial, remaining
+			if first == "stderr" {
+				stdout, stderr = stderr, stdout
+			}
+			var closes atomic.Int32
+			done := make(chan struct{})
+			svr := &httpd{log: logging.GetLog("test-web-term")}
+			go func() {
+				defer close(done)
+				svr.serveWebTerm(server, stdout, stderr, io.Discard, func() {
+					closes.Add(1)
+					remaining.Close()
+				}, "test", 0)
+			}()
+			require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+			kind, data, err := client.ReadMessage()
+			require.NoError(t, err)
+			require.Equal(t, websocket.BinaryMessage, kind)
+			require.Equal(t, "first", string(data))
+			_, err = sendRemaining.Write([]byte("second"))
+			require.NoError(t, err)
+			require.NoError(t, sendRemaining.Close())
+			kind, data, err = client.ReadMessage()
+			require.NoError(t, err)
+			require.Equal(t, websocket.BinaryMessage, kind)
+			require.Equal(t, "second", string(data))
+			kind, data, err = client.ReadMessage()
+			require.NoError(t, err)
+			require.Equal(t, websocket.TextMessage, kind)
+			require.Equal(t, "\r\nclosed.\r\n", string(data))
+			_, _, err = client.ReadMessage()
+			require.True(t, websocket.IsCloseError(err, websocket.CloseNoStatusReceived), "%v", err)
+			waitWebTerm(t, done)
+			require.EqualValues(t, 1, closes.Load())
+		})
+	}
+}
+
+func TestServeWebTermConcurrentOutput(t *testing.T) {
+	client, server := newTestWebsocketPair(t)
+	stdout, stdoutWriter := io.Pipe()
+	stderr, stderrWriter := io.Pipe()
+	t.Cleanup(func() {
+		stdout.Close()
+		stdoutWriter.Close()
+		stderr.Close()
+		stderrWriter.Close()
+	})
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, stdout, stderr, io.Discard, func() {
+			stdout.Close()
+			stderr.Close()
+		}, "test", 0)
+	}()
+	const count = 200
+	writeErrors := make(chan error, 2)
+	for prefix, pipe := range map[string]*io.PipeWriter{"o": stdoutWriter, "e": stderrWriter} {
+		go func() {
+			for i := 0; i < count; i++ {
+				if _, err := fmt.Fprintf(pipe, "%s%03d;", prefix, i); err != nil {
+					writeErrors <- err
+					return
+				}
+			}
+			writeErrors <- pipe.Close()
+		}()
+	}
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+	next := map[byte]int{'o': 0, 'e': 0}
+	for i := 0; i < count*2; i++ {
+		kind, data, err := client.ReadMessage()
+		require.NoError(t, err)
+		require.Equal(t, websocket.BinaryMessage, kind)
+		require.Len(t, data, 5)
+		prefix := data[0]
+		n, ok := next[prefix]
+		require.True(t, ok, "unexpected output %q", data)
+		require.Equal(t, fmt.Sprintf("%c%03d;", prefix, n), string(data))
+		next[prefix]++
+	}
+	require.Equal(t, count, next['o'])
+	require.Equal(t, count, next['e'])
+	for i := 0; i < 2; i++ {
+		require.NoError(t, <-writeErrors)
+	}
+	kind, data, err := client.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, websocket.TextMessage, kind)
+	require.Equal(t, "\r\nclosed.\r\n", string(data))
+	waitWebTerm(t, done)
+}
+
+func TestServeWebTermReadErrorPreservesData(t *testing.T) {
+	client, server := newTestWebsocketPair(t)
+	other, otherWriter := io.Pipe()
+	t.Cleanup(func() { other.Close(); otherWriter.Close() })
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, &webTermResultReader{data: []byte("last"), err: errors.New("output failed")},
+			other, io.Discard, func() { other.Close() }, "test", 0)
+	}()
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+	kind, data, err := client.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, websocket.BinaryMessage, kind)
+	require.Equal(t, "last", string(data))
+	kind, data, err = client.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, websocket.TextMessage, kind)
+	require.Equal(t, "\r\nError: output failed\r\n", string(data))
+	waitWebTerm(t, done)
+}
+
+func TestServeWebTermInput(t *testing.T) {
+	client, server := newTestWebsocketPair(t)
+	stdout, stdoutWriter := io.Pipe()
+	stderr, stderrWriter := io.Pipe()
+	input, inputWriter := io.Pipe()
+	t.Cleanup(func() {
+		stdout.Close()
+		stdoutWriter.Close()
+		stderr.Close()
+		stderrWriter.Close()
+		input.Close()
+		inputWriter.Close()
+	})
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, stdout, stderr, inputWriter, func() {
+			stdout.Close()
+			stderr.Close()
+			inputWriter.Close()
+		}, "test", 0)
+	}()
+	require.NoError(t, client.WriteMessage(websocket.BinaryMessage, []byte("abc")))
+	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte("def")))
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	result := make(chan readResult, 1)
+	go func() {
+		data := make([]byte, 6)
+		_, err := io.ReadFull(input, data)
+		result <- readResult{data, err}
+	}()
+	select {
+	case got := <-result:
+		require.NoError(t, got.err)
+		require.Equal(t, "abcdef", string(got.data))
+	case <-time.After(5 * time.Second):
+		t.Fatal("terminal input was not delivered")
+	}
+	require.NoError(t, client.Close())
+	waitWebTerm(t, done)
+}
+
+func TestServeWebTermInputFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "error", err: errors.New("input failed"), want: "input failed"},
+		{name: "short write", want: "short write"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := newTestWebsocketPair(t)
+			stdout, stdoutWriter := io.Pipe()
+			stderr, stderrWriter := io.Pipe()
+			t.Cleanup(func() {
+				stdout.Close()
+				stdoutWriter.Close()
+				stderr.Close()
+				stderrWriter.Close()
+			})
+			done := make(chan struct{})
+			svr := &httpd{log: logging.GetLog("test-web-term")}
+			go func() {
+				defer close(done)
+				svr.serveWebTerm(server, stdout, stderr, webTermFailingInput{err: tc.err}, func() {
+					stdout.Close()
+					stderr.Close()
+				}, "test", 0)
+			}()
+			require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+			require.NoError(t, client.WriteMessage(websocket.BinaryMessage, []byte("input")))
+			kind, data, err := client.ReadMessage()
+			require.NoError(t, err)
+			require.Equal(t, websocket.TextMessage, kind)
+			require.Equal(t, "\r\nError: "+tc.want+"\r\n", string(data))
+			waitWebTerm(t, done)
+		})
+	}
+}
+
+func TestServeWebTermInputFailureWithConcurrentOutput(t *testing.T) {
+	client, server := newTestWebsocketPair(t)
+	stdout, stdoutWriter := io.Pipe()
+	stderr, stderrWriter := io.Pipe()
+	t.Cleanup(func() {
+		stdout.Close()
+		stdoutWriter.Close()
+		stderr.Close()
+		stderrWriter.Close()
+	})
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, stdout, stderr, webTermFailingInput{err: errors.New("input failed")}, func() {
+			stdout.Close()
+			stderr.Close()
+		}, "test", 0)
+	}()
+	producersDone := make(chan struct{}, 2)
+	for prefix, pipe := range map[string]*io.PipeWriter{"o": stdoutWriter, "e": stderrWriter} {
+		go func() {
+			defer func() { producersDone <- struct{}{} }()
+			for {
+				if _, err := pipe.Write([]byte(prefix)); err != nil {
+					return
+				}
+			}
+		}()
+	}
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+	seen := map[string]bool{}
+	for !seen["o"] || !seen["e"] {
+		kind, data, err := client.ReadMessage()
+		require.NoError(t, err)
+		require.Equal(t, websocket.BinaryMessage, kind)
+		seen[string(data)] = true
+	}
+	require.NoError(t, client.WriteMessage(websocket.BinaryMessage, []byte("input")))
+	for {
+		kind, data, err := client.ReadMessage()
+		require.NoError(t, err)
+		if kind == websocket.TextMessage {
+			require.Equal(t, "\r\nError: input failed\r\n", string(data))
+			break
+		}
+		require.Equal(t, websocket.BinaryMessage, kind)
+	}
+	_, _, err := client.ReadMessage()
+	require.True(t, websocket.IsCloseError(err, websocket.CloseNoStatusReceived), "%v", err)
+	waitWebTerm(t, done)
+	waitWebTerm(t, producersDone)
+	waitWebTerm(t, producersDone)
+}
+
+func TestServeWebTermWriteFailureStopsBlockedInput(t *testing.T) {
+	client, server := newTestWebsocketPair(t)
+	stdout, stdoutWriter := io.Pipe()
+	stderr, stderrWriter := io.Pipe()
+	input := &webTermBlockedInput{started: make(chan struct{}), closed: make(chan struct{})}
+	t.Cleanup(func() {
+		stdout.Close()
+		stdoutWriter.Close()
+		stderr.Close()
+		stderrWriter.Close()
+	})
+	var closes atomic.Int32
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, stdout, stderr, input, func() {
+			closes.Add(1)
+			close(input.closed)
+			stdout.Close()
+			stderr.Close()
+		}, "test", 0)
+	}()
+	require.NoError(t, client.WriteMessage(websocket.BinaryMessage, []byte("input")))
+	waitWebTerm(t, input.started)
+	conn, ok := server.UnderlyingConn().(*net.TCPConn)
+	require.True(t, ok)
+	require.NoError(t, conn.CloseWrite())
+	_, err := stdoutWriter.Write([]byte("output"))
+	require.NoError(t, err)
+	waitWebTerm(t, done)
+	require.EqualValues(t, 1, closes.Load())
+}
+
+func TestServeWebTermClientDisconnect(t *testing.T) {
+	client, server := newTestWebsocketPair(t)
+	stdout, stdoutWriter := io.Pipe()
+	stderr, stderrWriter := io.Pipe()
+	t.Cleanup(func() {
+		stdout.Close()
+		stdoutWriter.Close()
+		stderr.Close()
+		stderrWriter.Close()
+	})
+	var closes atomic.Int32
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, stdout, stderr, io.Discard, func() {
+			closes.Add(1)
+			stdout.Close()
+			stderr.Close()
+		}, "test", 0)
+	}()
+	require.NoError(t, client.Close())
+	waitWebTerm(t, done)
+	require.EqualValues(t, 1, closes.Load())
+}
+
+func TestServeWebTermClientDisconnectWithBlockedInput(t *testing.T) {
+	client, server := newTestWebsocketPair(t)
+	stdout, stdoutWriter := io.Pipe()
+	stderr, stderrWriter := io.Pipe()
+	input := &webTermBlockedInput{started: make(chan struct{}), closed: make(chan struct{})}
+	t.Cleanup(func() {
+		stdout.Close()
+		stdoutWriter.Close()
+		stderr.Close()
+		stderrWriter.Close()
+	})
+	var closes atomic.Int32
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, stdout, stderr, input, func() {
+			closes.Add(1)
+			close(input.closed)
+			stdout.Close()
+			stderr.Close()
+		}, "test", 0)
+	}()
+	require.NoError(t, client.WriteMessage(websocket.BinaryMessage, []byte("input")))
+	waitWebTerm(t, input.started)
+	require.NoError(t, client.Close())
+	waitWebTerm(t, done)
+	require.EqualValues(t, 1, closes.Load())
+}
+
+func TestServeWebTermDisconnectInterruptsSSHInput(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	signer, err := ssh.NewSignerFromKey(key)
+	require.NoError(t, err)
+	config := &ssh.ServerConfig{NoClientAuth: true}
+	config.AddHostKey(signer)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { listener.Close() })
+	serverDone := make(chan struct{})
+	serverErrors := make(chan error, 1)
+	go func() {
+		defer close(serverDone)
+		raw, err := listener.Accept()
+		if err != nil {
+			serverErrors <- err
+			return
+		}
+		conn, channels, requests, err := ssh.NewServerConn(raw, config)
+		if err != nil {
+			raw.Close()
+			serverErrors <- err
+			return
+		}
+		defer conn.Close()
+		go ssh.DiscardRequests(requests)
+		channel, ok := <-channels
+		if !ok {
+			serverErrors <- errors.New("SSH session channel not received")
+			return
+		}
+		_, sessionRequests, err := channel.Accept()
+		if err != nil {
+			serverErrors <- err
+			return
+		}
+		go ssh.DiscardRequests(sessionRequests)
+		conn.Wait()
+	}()
+	sshClient, err := ssh.Dial("tcp", listener.Addr().String(), &ssh.ClientConfig{
+		User:            "test",
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { sshClient.Close() })
+	session, err := sshClient.NewSession()
+	require.NoError(t, err)
+	stdout, err := session.StdoutPipe()
+	require.NoError(t, err)
+	stderr, err := session.StderrPipe()
+	require.NoError(t, err)
+	stdin, err := session.StdinPipe()
+	require.NoError(t, err)
+	input := &webTermObservedInput{Writer: stdin, started: make(chan struct{}), done: make(chan struct{})}
+	term := &WebTerm{conn: sshClient, session: session, Stdin: stdin}
+	client, server := newTestWebsocketPair(t)
+	done := make(chan struct{})
+	svr := &httpd{log: logging.GetLog("test-web-term")}
+	go func() {
+		defer close(done)
+		svr.serveWebTerm(server, stdout, stderr, input, func() { sshClient.Close() }, "test", 0)
+		term.Close()
+	}()
+	require.NoError(t, client.WriteMessage(websocket.BinaryMessage, bytes.Repeat([]byte("x"), 4<<20)))
+	waitWebTerm(t, input.started)
+	select {
+	case <-input.done:
+		t.Fatal("SSH input did not block")
+	case <-time.After(100 * time.Millisecond):
+	}
+	require.NoError(t, client.Close())
+	waitWebTerm(t, done)
+	waitWebTerm(t, input.done)
+	waitWebTerm(t, serverDone)
+	select {
+	case err := <-serverErrors:
+		require.NoError(t, err)
+	default:
+	}
 }
 
 func newTestWebConsole(conn *websocket.Conn) *WebConsole {
@@ -4176,6 +4962,86 @@ func RunJsonRpcTest(t *testing.T, accessToken string, tc JsonRpcTestCase) {
 	})
 }
 
+func TestHttpRPCCancellationAndScope(t *testing.T) {
+	controller := &service.Controller{}
+	type observed struct {
+		user    string
+		request httpRPCRequest
+		value   any
+	}
+	started := make(chan observed, 1)
+	release := make(chan struct{})
+	defer close(release)
+	type contextKey struct{}
+	controller.RegisterJsonRpcHandler("test.cancel", func(ctx context.Context) error {
+		scope, err := modelUserScopeFromContext(ctx)
+		if err != nil {
+			return err
+		}
+		request, _ := ctx.Value(httpRPCRequestKey{}).(httpRPCRequest)
+		started <- observed{user: scope.User, request: request, value: ctx.Value(contextKey{})}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-release:
+			return errors.New("test released")
+		}
+	})
+	svr := &httpd{log: logging.GetLog("test-http-rpc"), serviceController: controller}
+	router := gin.New()
+	router.POST("/rpc", func(c *gin.Context) {
+		c.Set("api-token-authenticated", true)
+		c.Set("api-token-user", "alice")
+		svr.handleHttpRpc(c)
+	})
+	parent := context.WithValue(context.Background(), contextKey{}, "request value")
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, "/rpc", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"test.cancel","params":[]}`)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "198.51.100.10:12345"
+	recorder := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		router.ServeHTTP(recorder, req)
+	}()
+	select {
+	case got := <-started:
+		require.Equal(t, "alice", got.user)
+		require.Equal(t, "198.51.100.10", got.request.remoteIP)
+		require.False(t, got.request.authenticated)
+		require.Equal(t, "request value", got.value)
+	case <-time.After(time.Second):
+		t.Fatal("RPC handler did not start")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("RPC handler did not stop")
+	}
+	require.Contains(t, recorder.Body.String(), "context canceled")
+}
+
+func TestHttpRPCRejectsRemoteShutdownWithJWT(t *testing.T) {
+	controller := &service.Controller{}
+	server := &Server{}
+	controller.RegisterJsonRpcHandler("server.shutdown", server.Shutdown)
+	svr := &httpd{log: logging.GetLog("test-http-rpc"), serviceController: controller}
+	router := gin.New()
+	router.POST("/rpc", func(c *gin.Context) {
+		c.Set("jwt-claim", &jwt.RegisteredClaims{Subject: "alice"})
+		svr.handleHttpRpc(c)
+	})
+	req := httptest.NewRequest(http.MethodPost, "/rpc", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"server.shutdown","params":[]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "198.51.100.10:12345"
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+	require.Contains(t, recorder.Body.String(), "remote shutdown not allowed")
+}
+
 func TestBuildRpcCallParams(t *testing.T) {
 	type rpcPayload struct {
 		Count int    `json:"count"`
@@ -4440,6 +5306,7 @@ func TestHTTPDisconnectCancelsSQL(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+
 	_, err = conn.ExecContext(t.Context(), "INSERT INTO "+table+" VALUES (1)")
 	require.NoError(t, err)
 	// The aggregate cannot return its first row until the large join completes.
@@ -4610,4 +5477,1002 @@ func closeLogOnCleanup(t *testing.T, log logging.Log) {
 	t.Cleanup(func() {
 		require.NoError(t, closer.Close())
 	})
+}
+
+func lifecycleTestMetrics(t *testing.T) {
+	t.Helper()
+	if os.Getenv("GO_WANT_DO_RESTORE_HELPER") == "1" {
+		previous := spi.SetCollector(metric.NewCollector())
+		t.Cleanup(func() { spi.SetCollector(previous) })
+	}
+}
+
+func requireHTTPTimeoutReadClosed(t *testing.T, err error) {
+	t.Helper()
+	const windowsConnectionReset = syscall.Errno(10054)
+	if err != nil && !errors.Is(err, io.EOF) &&
+		!(runtime.GOOS == "windows" && errors.Is(err, windowsConnectionReset)) {
+		require.ErrorIs(t, err, syscall.ECONNRESET)
+	}
+}
+
+func TestHTTPTimeoutConnections(t *testing.T) {
+	lifecycleTestMetrics(t)
+	previousToken := spi.PrometheusBearerToken()
+	t.Cleanup(func() { spi.SetPrometheusBearerToken(previousToken) })
+	const timeout = 150 * time.Millisecond
+	handler := func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}
+	svr, err := NewHttp(
+		WithHttpListenAddress("tcp://127.0.0.1:0"),
+		WithHttpReadHeaderTimeout(timeout),
+		WithHttpIdleTimeout(timeout),
+		WithHttpMqttWsHandlerFunc(handler),
+	)
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	addr := strings.TrimPrefix(svr.AdvertiseAddress(), "http://")
+
+	dial := func(t *testing.T) net.Conn {
+		t.Helper()
+		conn, err := net.Dial("tcp", addr)
+		require.NoError(t, err)
+		t.Cleanup(func() { conn.Close() })
+		require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+		return conn
+	}
+	readResponse := func(t *testing.T, conn net.Conn, reader *bufio.Reader) {
+		t.Helper()
+		_, err := io.WriteString(conn, "GET /web/api/mqtt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		require.NoError(t, err)
+		rsp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodGet})
+		require.NoError(t, err)
+		require.Equal(t, http.StatusNoContent, rsp.StatusCode)
+		require.NoError(t, rsp.Body.Close())
+	}
+	assertClosed := func(t *testing.T, conn net.Conn) {
+		t.Helper()
+		_, err := io.ReadAll(conn)
+		requireHTTPTimeoutReadClosed(t, err)
+	}
+
+	t.Run("incomplete first header", func(t *testing.T) {
+		conn := dial(t)
+		_, err := io.WriteString(conn, "GET /web/api/mqtt HTTP/1.1\r\nHost:")
+		require.NoError(t, err)
+		assertClosed(t, conn)
+	})
+	t.Run("idle keep-alive", func(t *testing.T) {
+		conn := dial(t)
+		reader := bufio.NewReader(conn)
+		readResponse(t, conn, reader)
+		readResponse(t, conn, reader)
+		_, err := reader.ReadByte()
+		require.Error(t, err)
+		requireHTTPTimeoutReadClosed(t, err)
+	})
+	t.Run("incomplete subsequent header", func(t *testing.T) {
+		conn := dial(t)
+		reader := bufio.NewReader(conn)
+		readResponse(t, conn, reader)
+		_, err := io.WriteString(conn, "GET /web/api/mqtt HTTP/1.1\r\nHost:")
+		require.NoError(t, err)
+		_, err = io.ReadAll(reader)
+		requireHTTPTimeoutReadClosed(t, err)
+	})
+	t.Run("zero disables deadlines", func(t *testing.T) {
+		disabled, err := NewHttp(
+			WithHttpListenAddress("tcp://127.0.0.1:0"),
+			WithHttpReadHeaderTimeout(0), WithHttpIdleTimeout(0),
+			WithHttpMqttWsHandlerFunc(handler),
+		)
+		require.NoError(t, err)
+		require.NoError(t, disabled.Start())
+		t.Cleanup(disabled.Stop)
+		conn, err := net.Dial("tcp", strings.TrimPrefix(disabled.AdvertiseAddress(), "http://"))
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = io.WriteString(conn, "GET /web/api/mqtt HTTP/1.1\r\nHost:")
+		require.NoError(t, err)
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*timeout)))
+		_, err = conn.Read(make([]byte, 1))
+		var netErr net.Error
+		require.ErrorAs(t, err, &netErr)
+		require.True(t, netErr.Timeout())
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+		_, err = io.WriteString(conn, " localhost\r\n\r\n")
+		require.NoError(t, err)
+		reader := bufio.NewReader(conn)
+		rsp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodGet})
+		require.NoError(t, err)
+		require.Equal(t, http.StatusNoContent, rsp.StatusCode)
+		require.NoError(t, rsp.Body.Close())
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*timeout)))
+		_, err = reader.ReadByte()
+		require.ErrorAs(t, err, &netErr)
+		require.True(t, netErr.Timeout())
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+		readResponse(t, conn, reader)
+	})
+}
+
+func TestHTTPTimeoutActiveStreams(t *testing.T) {
+	lifecycleTestMetrics(t)
+	previousToken := spi.PrometheusBearerToken()
+	t.Cleanup(func() { spi.SetPrometheusBearerToken(previousToken) })
+	const timeout = 150 * time.Millisecond
+	uploadStarted := make(chan struct{})
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("kind") {
+		case "upload":
+			first := make([]byte, 1)
+			if _, err := io.ReadFull(r.Body, first); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			close(uploadStarted)
+			rest, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Write(append(first, rest...))
+		case "sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: first\n\n")
+			w.(http.Flusher).Flush()
+			time.Sleep(3 * timeout)
+			io.WriteString(w, "data: second\n\n")
+			w.(http.Flusher).Flush()
+		case "websocket":
+			conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			kind, data, err := conn.ReadMessage()
+			if err == nil {
+				conn.WriteMessage(kind, data)
+			}
+		}
+	}
+	svr, err := NewHttp(
+		WithHttpListenAddress("tcp://127.0.0.1:0"),
+		WithHttpReadHeaderTimeout(timeout),
+		WithHttpIdleTimeout(timeout),
+		WithHttpMqttWsHandlerFunc(handler),
+	)
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	base := svr.AdvertiseAddress() + "/web/api/mqtt?kind="
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	t.Run("slow request body", func(t *testing.T) {
+		reader, writer := io.Pipe()
+		defer reader.Close()
+		defer writer.Close()
+		req, err := http.NewRequest(http.MethodGet, base+"upload", reader)
+		require.NoError(t, err)
+		result := make(chan struct {
+			body string
+			err  error
+		}, 1)
+		go func() {
+			rsp, err := client.Do(req)
+			if err != nil {
+				result <- struct {
+					body string
+					err  error
+				}{"", err}
+				return
+			}
+			body, err := io.ReadAll(rsp.Body)
+			rsp.Body.Close()
+			result <- struct {
+				body string
+				err  error
+			}{string(body), err}
+		}()
+		_, err = writer.Write([]byte("a"))
+		require.NoError(t, err)
+		select {
+		case <-uploadStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("upload did not start")
+		}
+		time.Sleep(3 * timeout)
+		largeBody := bytes.Repeat([]byte("b"), 1<<20)
+		_, err = writer.Write(largeBody)
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		select {
+		case got := <-result:
+			require.NoError(t, got.err)
+			require.Equal(t, "a"+string(largeBody), got.body)
+		case <-time.After(2 * time.Second):
+			t.Fatal("upload did not complete")
+		}
+	})
+	t.Run("SSE", func(t *testing.T) {
+		rsp, err := client.Get(base + "sse")
+		require.NoError(t, err)
+		defer rsp.Body.Close()
+		body, err := io.ReadAll(rsp.Body)
+		require.NoError(t, err)
+		require.Equal(t, "data: first\n\ndata: second\n\n", string(body))
+	})
+	t.Run("WebSocket", func(t *testing.T) {
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(base+"websocket", "http"), nil)
+		require.NoError(t, err)
+		defer conn.Close()
+		time.Sleep(3 * timeout)
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("hello")))
+		_, data, err := conn.ReadMessage()
+		require.NoError(t, err)
+		require.Equal(t, "hello", string(data))
+	})
+}
+
+func TestHTTPTimeoutConfiguredStartup(t *testing.T) {
+	if os.Getenv("NEO_HTTP_TIMEOUT_START_TEST") != "1" {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHTTPTimeoutConfiguredStartup$")
+		cmd.Env = append(os.Environ(), "GO_WANT_DO_RESTORE_HELPER=1", "NEO_HTTP_TIMEOUT_START_TEST=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+	lifecycleTestMetrics(t)
+	tql.Init()
+	t.Cleanup(tql.Deinit)
+	previousToken := spi.PrometheusBearerToken()
+	t.Cleanup(func() { spi.SetPrometheusBearerToken(previousToken) })
+	args := []string{"neo", "serve", "--http-read-header-timeout=250ms", "--http-idle-timeout=1s"}
+	_, config, err := loadServerConfiguration(args, "edge", false, serverBootOptions{pname: "neo-test"}, nil)
+	require.NoError(t, err)
+	config.Http.Listeners = []string{"tcp://127.0.0.1:0"}
+	svr := &Server{Config: *config}
+	require.NoError(t, svr.startHttpServer())
+	t.Cleanup(svr.httpd.Stop)
+	require.Equal(t, 250*time.Millisecond, svr.httpd.httpServer.ReadHeaderTimeout)
+	require.Equal(t, time.Second, svr.httpd.httpServer.IdleTimeout)
+	require.Zero(t, svr.httpd.httpServer.ReadTimeout)
+	require.Zero(t, svr.httpd.httpServer.WriteTimeout)
+}
+
+func TestHTTPTimeoutUnixListener(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix sockets are not supported")
+	}
+	lifecycleTestMetrics(t)
+	previousToken := spi.PrometheusBearerToken()
+	t.Cleanup(func() { spi.SetPrometheusBearerToken(previousToken) })
+	dir, err := os.MkdirTemp("", "s")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.Remove(dir)) })
+	socket := filepath.Join(dir, "s")
+	svr, err := NewHttp(
+		WithHttpListenAddress("unix://"+socket),
+		WithHttpReadHeaderTimeout(150*time.Millisecond),
+		WithHttpMqttWsHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}),
+	)
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	conn, err := net.Dial("unix", socket)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+	_, err = io.WriteString(conn, "GET /web/api/mqtt HTTP/1.1\r\nHost:")
+	require.NoError(t, err)
+	_, err = io.ReadAll(conn)
+	requireHTTPTimeoutReadClosed(t, err)
+}
+
+func TestPrometheusConfiguredHTTPStartup(t *testing.T) {
+	if os.Getenv("NEO_PROMETHEUS_START_TEST") != "1" {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPrometheusConfiguredHTTPStartup$")
+		cmd.Env = append(os.Environ(), "GO_WANT_DO_RESTORE_HELPER=1", "NEO_PROMETHEUS_START_TEST=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+
+	lifecycleTestMetrics(t)
+	tql.Init()
+	t.Cleanup(tql.Deinit)
+	t.Cleanup(util.RunShutdownHooks)
+	prevToken := spi.PrometheusBearerToken()
+	t.Cleanup(func() { spi.SetPrometheusBearerToken(prevToken) })
+	spi.SetPrometheusBearerToken("previous-token")
+
+	args := []string{"neo", "serve", "--http-statz-token", " configured-token ", "--http-allow-statz", "192.0.2.10"}
+	_, config, err := loadServerConfiguration(args, "edge", false, serverBootOptions{pname: "neo-test"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, " configured-token ", config.Http.StatzToken)
+	config.Http.Listeners = []string{"tcp://127.0.0.1:0"}
+	svr := &Server{Config: *config}
+	require.NoError(t, svr.startHttpServer())
+	require.Equal(t, "configured-token", spi.PrometheusBearerToken())
+
+	expvar.NewInt("machbase:prometheus_configured_http_test").Set(42)
+	path := "/debug/metrics?keys=machbase:prometheus_configured_http_test"
+	for _, tc := range []struct {
+		name   string
+		auth   string
+		status int
+	}{
+		{name: "missing", status: http.StatusUnauthorized},
+		{name: "wrong", auth: "Bearer wrong-token", status: http.StatusUnauthorized},
+		{name: "matching", auth: "Bearer configured-token", status: http.StatusOK},
+		{name: "case-insensitive scheme", auth: "bearer configured-token", status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, svr.httpd.AdvertiseAddress()+path, nil)
+			require.NoError(t, err)
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			rsp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer rsp.Body.Close()
+			require.Equal(t, tc.status, rsp.StatusCode)
+			if tc.status == http.StatusOK {
+				require.Contains(t, rsp.Header.Get("Content-Type"), "text/plain")
+				body, err := io.ReadAll(rsp.Body)
+				require.NoError(t, err)
+				require.Contains(t, string(body), "prometheus_configured_http_test 42 ")
+			}
+		})
+	}
+
+	router := svr.httpd.Router()
+	for _, tc := range []struct {
+		remote string
+		auth   string
+		status int
+	}{
+		{remote: "192.0.2.20:1234", auth: "Bearer configured-token", status: http.StatusForbidden},
+		{remote: "192.0.2.20:1234", status: http.StatusForbidden},
+		{remote: "192.0.2.10:1234", status: http.StatusUnauthorized},
+		{remote: "192.0.2.10:1234", auth: "Bearer configured-token", status: http.StatusOK},
+	} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = tc.remote
+		req.Header.Set("Authorization", tc.auth)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		require.Equal(t, tc.status, rec.Code)
+	}
+
+	second, err := NewHttp(WithHttpListenAddress("tcp://127.0.0.1:0"), WithHttpStatzToken(""))
+	require.NoError(t, err)
+	require.NoError(t, second.Start())
+	t.Cleanup(second.Stop)
+	rsp, err := http.Get(svr.httpd.AdvertiseAddress() + path)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, rsp.StatusCode)
+	require.NoError(t, rsp.Body.Close())
+	second.Stop()
+	require.Empty(t, spi.PrometheusBearerToken())
+	util.RunShutdownHooks()
+
+	spi.SetPrometheusBearerToken("previous-token")
+	_, config, err = loadServerConfiguration([]string{"neo", "serve"}, "edge", false, serverBootOptions{pname: "neo-test"}, nil)
+	require.NoError(t, err)
+	require.Empty(t, config.Http.StatzToken)
+	svr.Http.StatzToken = config.Http.StatzToken
+	require.NoError(t, svr.startHttpServer())
+	require.Empty(t, spi.PrometheusBearerToken())
+	rsp, err = http.Get(svr.httpd.AdvertiseAddress() + path)
+	require.NoError(t, err)
+	defer rsp.Body.Close()
+	require.Equal(t, http.StatusOK, rsp.StatusCode)
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.RemoteAddr = "192.0.2.20:1234"
+	rec := httptest.NewRecorder()
+	svr.httpd.Router().ServeHTTP(rec, req)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+}
+
+func TestPrometheusFailedStartPreservesToken(t *testing.T) {
+	prevToken := spi.PrometheusBearerToken()
+	t.Cleanup(func() { spi.SetPrometheusBearerToken(prevToken) })
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer occupied.Close()
+	for _, token := range []string{"", "new-token"} {
+		spi.SetPrometheusBearerToken("previous-token")
+		svr, err := NewHttp(WithHttpListenAddress("tcp://127.0.0.1:0", "tcp://"+occupied.Addr().String()), WithHttpStatzToken(token))
+		require.NoError(t, err)
+		require.Error(t, svr.Start())
+		require.Equal(t, "previous-token", spi.PrometheusBearerToken())
+	}
+}
+
+func TestHTTPLifecycleStartRollback(t *testing.T) {
+	lifecycleTestMetrics(t)
+	first, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	firstAddr := first.Addr().String()
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer occupied.Close()
+	require.NoError(t, first.Close())
+
+	svr, err := NewHttp(WithHttpListenAddress("tcp://"+firstAddr, "tcp://"+occupied.Addr().String()))
+	require.NoError(t, err)
+	require.Error(t, svr.Start())
+	require.Empty(t, svr.AdvertiseAddress())
+	svr.Stop()
+	rebound, err := net.Listen("tcp", firstAddr)
+	require.NoError(t, err)
+	require.NoError(t, rebound.Close())
+
+	require.NoError(t, occupied.Close())
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	require.ErrorContains(t, svr.Start(), "already started")
+	for _, l := range svr.listeners {
+		rsp, err := http.Get("http://" + l.Addr().String() + "/")
+		require.NoError(t, err)
+		require.NoError(t, rsp.Body.Close())
+	}
+	svr.Stop()
+	svr.Stop()
+	require.Empty(t, svr.AdvertiseAddress())
+	require.NoError(t, svr.Start())
+	svr.Stop()
+}
+
+type lifecycleBaseLog interface {
+	logging.Log
+}
+
+type lifecycleTestLog struct {
+	lifecycleBaseLog
+	errors chan string
+}
+
+func (l *lifecycleTestLog) Errorf(format string, args ...any) {
+	l.errors <- fmt.Sprintf(format, args...)
+}
+
+func TestHTTPLifecycleServeError(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	require.NoError(t, listener.Close())
+	logger := &lifecycleTestLog{lifecycleBaseLog: logging.GetLog("test-http-serve"), errors: make(chan string, 1)}
+	svr := &httpd{log: logger}
+	svr.serveHTTP(&http.Server{}, listener)
+	select {
+	case message := <-logger.errors:
+		require.Contains(t, message, "HTTP listener")
+		require.Contains(t, message, "closed network connection")
+	default:
+		t.Fatal("unexpected listener failure was not logged")
+	}
+	listener, err = net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := &http.Server{}
+	require.NoError(t, server.Close())
+	svr.serveHTTP(server, listener)
+	select {
+	case message := <-logger.errors:
+		t.Fatalf("normal shutdown logged as a listener failure: %s", message)
+	default:
+	}
+}
+
+func TestHTTPLifecycleGracefulRequest(t *testing.T) {
+	lifecycleTestMetrics(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	svr, err := NewHttp(
+		WithHttpListenAddress("tcp://127.0.0.1:0"),
+		WithHttpMqttWsHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(started)
+			<-release
+			w.WriteHeader(http.StatusNoContent)
+		}),
+	)
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	result := make(chan error, 1)
+	go func() {
+		rsp, err := http.Get(svr.AdvertiseAddress() + "/web/api/mqtt")
+		if err == nil {
+			if rsp.StatusCode != http.StatusNoContent {
+				err = fmt.Errorf("unexpected status: %s", rsp.Status)
+			}
+			rsp.Body.Close()
+		}
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("request did not start")
+	}
+	stopped := make(chan struct{})
+	go func() { svr.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("shutdown did not wait for the active request")
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("request did not finish")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not finish")
+	}
+}
+
+func TestHTTPLifecycleClosesUpgradedConnections(t *testing.T) {
+	lifecycleTestMetrics(t)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	oldKey := spi.DefaultKey()
+	spi.SetDefaultKey("sys", key)
+	t.Cleanup(func() { spi.SetDefaultKey("sys", oldKey) })
+	sshListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer sshListener.Close()
+	sshStarted := make(chan struct{})
+	sshClosed := make(chan struct{})
+	go func() {
+		conn, err := sshListener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		close(sshStarted)
+		io.Copy(io.Discard, conn)
+		close(sshClosed)
+	}()
+
+	proxyClosed := make(chan struct{})
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.ReadMessage()
+		close(proxyClosed)
+	}))
+	defer target.Close()
+	pm := NewProxyManager()
+	_, err = pm.Register(ProxyRegisterRequest{Service: "demo", Prefix: "/ws/", Target: target.URL})
+	require.NoError(t, err)
+	mqttStarted := make(chan struct{})
+	mqttClosed := make(chan struct{})
+	mqtt := &WsListener{
+		upgrader: &websocket.Upgrader{Subprotocols: []string{"mqtt"}},
+		establish: func(_ string, conn net.Conn) error {
+			close(mqttStarted)
+			io.Copy(io.Discard, conn)
+			close(mqttClosed)
+			return nil
+		},
+	}
+	auth := &Server{neoShellAddress: sshListener.Addr().String(), proxyMgr: pm}
+	svr, err := NewHttp(
+		WithHttpListenAddress("tcp://127.0.0.1:0"),
+		WithHttpAuthServer(auth, false),
+		WithHttpMqttWsHandlerFunc(mqtt.WsHandler),
+	)
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	token, _, _, err := svr.issueAccessToken("sys")
+	require.NoError(t, err)
+	base := "ws" + strings.TrimPrefix(svr.AdvertiseAddress(), "http")
+	dial := func(path string) *websocket.Conn {
+		conn, _, err := websocket.DefaultDialer.Dial(base+path, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	console := dial("/web/api/console/lifecycle/data?token=" + url.QueryEscape(token))
+	require.Eventually(t, func() bool {
+		return eventbus.Default.HasCallback("console:sys:lifecycle")
+	}, time.Second, 10*time.Millisecond)
+	term := dial("/web/api/term/lifecycle/data?token=" + url.QueryEscape(token))
+	select {
+	case <-sshStarted:
+	case <-time.After(time.Second):
+		t.Fatal("terminal SSH connection did not start")
+	}
+	mqttConn := dial("/web/api/mqtt")
+	select {
+	case <-mqttStarted:
+	case <-time.After(time.Second):
+		t.Fatal("MQTT WebSocket did not start")
+	}
+	proxy := dial("/web/services/demo/ws/echo")
+	tracker := svr.connections
+	require.Eventually(t, func() bool {
+		tracker.mu.Lock()
+		defer tracker.mu.Unlock()
+		return len(tracker.hijacked) == 4
+	}, time.Second, 10*time.Millisecond)
+	svr.Stop()
+	for _, conn := range []*websocket.Conn{console, term, mqttConn, proxy} {
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+		_, _, err := conn.ReadMessage()
+		require.Error(t, err)
+		var netErr net.Error
+		require.False(t, errors.As(err, &netErr) && netErr.Timeout(), "%v", err)
+	}
+	for _, done := range []<-chan struct{}{sshClosed, mqttClosed, proxyClosed} {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("upgraded connection did not release its backend")
+		}
+	}
+	require.Eventually(t, func() bool {
+		return !eventbus.Default.HasCallback("console:sys:lifecycle")
+	}, time.Second, 10*time.Millisecond)
+	tracker.mu.Lock()
+	remaining := len(tracker.hijacked)
+	tracker.mu.Unlock()
+	require.Zero(t, remaining)
+}
+
+func TestHTTPLifecycleShutdownDuringUpgrade(t *testing.T) {
+	lifecycleTestMetrics(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	svr, err := NewHttp(
+		WithHttpListenAddress("tcp://127.0.0.1:0"),
+		WithHttpMqttWsHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-release
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err == nil {
+				defer conn.Close()
+				conn.ReadMessage()
+			}
+		}),
+	)
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	tracker := svr.connections
+	result := make(chan *websocket.Conn, 1)
+	go func() {
+		conn, _, _ := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(svr.AdvertiseAddress(), "http")+"/web/api/mqtt", nil)
+		result <- conn
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("upgrade handler did not start")
+	}
+	stopped := make(chan struct{})
+	go func() { svr.Stop(); close(stopped) }()
+	select {
+	case <-tracker.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not start")
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case conn := <-result:
+		if conn != nil {
+			defer conn.Close()
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+			_, _, err := conn.ReadMessage()
+			require.Error(t, err)
+			var netErr net.Error
+			require.False(t, errors.As(err, &netErr) && netErr.Timeout(), "%v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("upgrade did not finish")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not finish")
+	}
+}
+
+func TestHTTPLifecycleShutdownTimeout(t *testing.T) {
+	lifecycleTestMetrics(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	svr, err := NewHttp(
+		WithHttpListenAddress("tcp://127.0.0.1:0"),
+		WithHttpMqttWsHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(started)
+			<-release
+		}),
+	)
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	tracker := svr.connections
+	requestDone := make(chan error, 1)
+	go func() {
+		rsp, err := http.Get(svr.AdvertiseAddress() + "/web/api/mqtt")
+		if err == nil {
+			rsp.Body.Close()
+			requestDone <- fmt.Errorf("request unexpectedly returned %s", rsp.Status)
+			return
+		}
+		requestDone <- nil
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("request did not start")
+	}
+	tick := time.Now()
+	svr.Stop()
+	require.GreaterOrEqual(t, time.Since(tick), 2500*time.Millisecond)
+	require.Less(t, time.Since(tick), 5*time.Second)
+	select {
+	case err := <-requestDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("forced close did not release the client")
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case <-tracker.idle:
+	case <-time.After(time.Second):
+		t.Fatal("released handler did not finish")
+	}
+}
+
+func TestHTTPLifecycleImmediateConcurrentStop(t *testing.T) {
+	lifecycleTestMetrics(t)
+	svr, err := NewHttp(WithHttpListenAddress("tcp://127.0.0.1:0"))
+	require.NoError(t, err)
+	for range 20 {
+		require.NoError(t, svr.Start())
+		address := svr.listeners[0].Addr().String()
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() { defer wg.Done(); svr.Stop() }()
+		}
+
+		wg.Wait()
+		listener, err := net.Listen("tcp", address)
+		require.NoError(t, err)
+		require.NoError(t, listener.Close())
+	}
+}
+
+func TestHTTPLifecycleClosesActiveTerminal(t *testing.T) {
+	lifecycleTestMetrics(t)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	oldKey := spi.DefaultKey()
+	spi.SetDefaultKey("sys", key)
+	t.Cleanup(func() { spi.SetDefaultKey("sys", oldKey) })
+	signer, err := ssh.NewSignerFromKey(key)
+	require.NoError(t, err)
+	config := &ssh.ServerConfig{NoClientAuth: true}
+	config.AddHostKey(signer)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	sshDone := make(chan struct{})
+	sshErr := make(chan error, 1)
+	go func() {
+		defer close(sshDone)
+		raw, err := listener.Accept()
+		if err != nil {
+			sshErr <- err
+			return
+		}
+		conn, channels, requests, err := ssh.NewServerConn(raw, config)
+		if err != nil {
+			raw.Close()
+			sshErr <- err
+			return
+		}
+		defer conn.Close()
+		go ssh.DiscardRequests(requests)
+		channel, ok := <-channels
+		if !ok {
+			sshErr <- errors.New("SSH session was not opened")
+			return
+		}
+		ch, sessionRequests, err := channel.Accept()
+		if err != nil {
+			sshErr <- err
+			return
+		}
+		defer ch.Close()
+		go func() {
+			for req := range sessionRequests {
+				if req.WantReply {
+					req.Reply(true, nil)
+				}
+			}
+		}()
+		conn.Wait()
+	}()
+	auth := &Server{neoShellAddress: listener.Addr().String()}
+	svr, err := NewHttp(WithHttpListenAddress("tcp://127.0.0.1:0"), WithHttpAuthServer(auth, false))
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	token, _, _, err := svr.issueAccessToken("sys")
+	require.NoError(t, err)
+	client, _, err := websocket.DefaultDialer.Dial(
+		"ws"+strings.TrimPrefix(svr.AdvertiseAddress(), "http")+"/web/api/term/active-lifecycle/data?token="+url.QueryEscape(token), nil)
+	require.NoError(t, err)
+	defer client.Close()
+	require.Eventually(t, func() bool {
+		_, found := terminals.Find("sys-active-lifecycle")
+		return found
+	}, 2*time.Second, 10*time.Millisecond)
+	svr.Stop()
+	select {
+	case <-sshDone:
+	case <-time.After(time.Second):
+		t.Fatal("terminal SSH session did not stop")
+	}
+	select {
+	case err := <-sshErr:
+		require.NoError(t, err)
+	default:
+	}
+	_, found := terminals.Find("sys-active-lifecycle")
+	require.False(t, found)
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(time.Second)))
+	_, _, err = client.ReadMessage()
+	require.Error(t, err)
+}
+
+func TestHTTPLifecycleForgetsClosedUpgrade(t *testing.T) {
+	lifecycleTestMetrics(t)
+	svr, err := NewHttp(WithHttpListenAddress("tcp://127.0.0.1:0"))
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	token, _, _, err := svr.issueAccessToken("sys")
+	require.NoError(t, err)
+	client, _, err := websocket.DefaultDialer.Dial(
+		"ws"+strings.TrimPrefix(svr.AdvertiseAddress(), "http")+"/web/api/console/forget-lifecycle/data?token="+url.QueryEscape(token), nil)
+	require.NoError(t, err)
+	tracker := svr.connections
+	require.Eventually(t, func() bool {
+		tracker.mu.Lock()
+		defer tracker.mu.Unlock()
+		return len(tracker.hijacked) == 1
+	}, time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return eventbus.Default.HasCallback("console:sys:forget-lifecycle")
+	}, time.Second, 10*time.Millisecond)
+	require.NoError(t, client.Close())
+	require.Eventually(t, func() bool {
+		tracker.mu.Lock()
+		defer tracker.mu.Unlock()
+		return len(tracker.hijacked) == 0
+	}, time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return !eventbus.Default.HasCallback("console:sys:forget-lifecycle")
+	}, time.Second, 10*time.Millisecond)
+}
+
+func TestHTTPLifecycleProxyPreservesHalfClose(t *testing.T) {
+	lifecycleTestMetrics(t)
+	backendResult := make(chan error, 1)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			backendResult <- err
+			return
+		}
+		defer conn.Close()
+		if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n"); err != nil {
+			backendResult <- err
+			return
+		}
+		if err := rw.Flush(); err != nil {
+			backendResult <- err
+			return
+		}
+		if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+			backendResult <- err
+			return
+		}
+		data := make([]byte, 5)
+		if _, err := io.ReadFull(rw, data); err != nil {
+			backendResult <- err
+			return
+		}
+		if string(data) != "hello" {
+			backendResult <- fmt.Errorf("unexpected payload: %q", data)
+			return
+		}
+		backendResult <- nil
+	}))
+	defer target.Close()
+	pm := NewProxyManager()
+	_, err := pm.Register(ProxyRegisterRequest{Service: "demo", Prefix: "/ws/", Target: target.URL})
+	require.NoError(t, err)
+	svr, err := NewHttp(WithHttpListenAddress("tcp://127.0.0.1:0"), WithHttpAuthServer(&Server{proxyMgr: pm}, false))
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(svr.AdvertiseAddress(), "http://"))
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+	_, err = io.WriteString(conn, "GET /web/services/demo/ws/echo HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n")
+	require.NoError(t, err)
+	reader := bufio.NewReader(conn)
+	req := &http.Request{Method: http.MethodGet}
+	rsp, err := http.ReadResponse(reader, req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, rsp.StatusCode)
+	_, err = reader.ReadByte()
+	require.ErrorIs(t, err, io.EOF)
+	_, err = io.WriteString(conn, "hello")
+	require.NoError(t, err)
+	select {
+	case err := <-backendResult:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("proxy did not forward data after backend half-close")
+	}
+}
+
+func TestHTTPLifecycleUnixListener(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix sockets are not supported")
+	}
+	lifecycleTestMetrics(t)
+	dir, err := os.MkdirTemp("", "http-u-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.Remove(dir)) })
+	socket := filepath.Join(dir, "http.sock")
+	svr, err := NewHttp(WithHttpListenAddress("unix://"+socket, "tcp://127.0.0.1:0"))
+	require.NoError(t, err)
+	require.NoError(t, svr.Start())
+	t.Cleanup(svr.Stop)
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+	rsp, err := client.Get("http://unix/web/")
+	require.NoError(t, err)
+	require.NoError(t, rsp.Body.Close())
+	svr.Stop()
+	_, err = os.Stat(socket)
+	require.ErrorIs(t, err, os.ErrNotExist)
 }

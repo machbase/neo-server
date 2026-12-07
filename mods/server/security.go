@@ -23,7 +23,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gofrs/uuid/v5"
 	"github.com/golang-jwt/jwt/v4"
-	"github.com/machbase/neo-server/v8/booter"
 	"github.com/machbase/neo-server/v8/spi"
 	"golang.org/x/crypto/ssh"
 )
@@ -58,19 +57,23 @@ type AuthServer interface {
 }
 
 type JwtCacheValue struct {
-	Rt   string
-	When time.Time
+	Rt        string
+	When      time.Time
+	ExpiresAt time.Time
 }
 
 type JwtCache interface {
 	SetRefreshToken(id string, rt string)
+	SetRefreshTokenUntil(id string, rt string, expiresAt time.Time)
 	GetRefreshToken(id string) (string, bool)
 	RemoveRefreshToken(id string)
+	ReplaceRefreshToken(id string, rt string, newID string, newRT string, expiresAt time.Time) bool
 }
 
 type jwtMemCache struct {
-	rtTable map[string]*JwtCacheValue
-	rtLock  sync.RWMutex
+	rtTable   map[string]*JwtCacheValue
+	rtLock    sync.Mutex
+	nextPrune time.Time
 }
 
 func NewJwtCache() JwtCache {
@@ -80,29 +83,71 @@ func NewJwtCache() JwtCache {
 }
 
 func (svr *jwtMemCache) SetRefreshToken(id string, rt string) {
+	svr.SetRefreshTokenUntil(id, rt, time.Time{})
+}
+
+func (svr *jwtMemCache) pruneExpired(now time.Time) {
+	if now.Before(svr.nextPrune) {
+		return
+	}
+	for id, value := range svr.rtTable {
+		if !value.ExpiresAt.IsZero() && !now.Before(value.ExpiresAt) {
+			delete(svr.rtTable, id)
+		}
+	}
+	svr.nextPrune = now.Add(time.Minute)
+}
+
+func (svr *jwtMemCache) SetRefreshTokenUntil(id string, rt string, expiresAt time.Time) {
 	svr.rtLock.Lock()
 	defer svr.rtLock.Unlock()
+	now := time.Now()
+	svr.pruneExpired(now)
 	svr.rtTable[id] = &JwtCacheValue{
-		Rt:   rt,
-		When: time.Now(),
+		Rt:        rt,
+		When:      now,
+		ExpiresAt: expiresAt,
 	}
 }
 
 func (svr *jwtMemCache) GetRefreshToken(id string) (string, bool) {
-	svr.rtLock.RLock()
-	defer svr.rtLock.RUnlock()
+	svr.rtLock.Lock()
+	defer svr.rtLock.Unlock()
+	now := time.Now()
+	svr.pruneExpired(now)
 	val, ok := svr.rtTable[id]
-	if val != nil {
-		return val.Rt, ok
-	} else {
-		return "", ok
+	if !ok || val == nil {
+		return "", false
 	}
+	if !val.ExpiresAt.IsZero() && !now.Before(val.ExpiresAt) {
+		delete(svr.rtTable, id)
+		return "", false
+	}
+	return val.Rt, true
 }
 
 func (svr *jwtMemCache) RemoveRefreshToken(id string) {
 	svr.rtLock.Lock()
 	defer svr.rtLock.Unlock()
+	svr.pruneExpired(time.Now())
 	delete(svr.rtTable, id)
+}
+
+func (svr *jwtMemCache) ReplaceRefreshToken(id string, rt string, newID string, newRT string, expiresAt time.Time) bool {
+	svr.rtLock.Lock()
+	defer svr.rtLock.Unlock()
+	now := time.Now()
+	svr.pruneExpired(now)
+	value, ok := svr.rtTable[id]
+	if !ok || value.Rt != rt || (!value.ExpiresAt.IsZero() && !now.Before(value.ExpiresAt)) {
+		if ok && !value.ExpiresAt.IsZero() && !now.Before(value.ExpiresAt) {
+			delete(svr.rtTable, id)
+		}
+		return false
+	}
+	delete(svr.rtTable, id)
+	svr.rtTable[newID] = &JwtCacheValue{Rt: newRT, When: now, ExpiresAt: expiresAt}
+	return true
 }
 
 type JwtConfig struct {
@@ -223,6 +268,12 @@ var idgen = uuid.NewGen()
 
 type Claim = *jwt.RegisteredClaims
 
+const (
+	jwtAccessAudience  = "machbase-neo:access"
+	jwtRefreshAudience = "machbase-neo:refresh"
+	jwtSessionPrefix   = "machbase-neo:session:"
+)
+
 func NewClaimEmpty() Claim {
 	return &jwt.RegisteredClaims{}
 }
@@ -232,6 +283,7 @@ func NewClaim(loginName string) Claim {
 	claim := &jwt.RegisteredClaims{
 		Issuer:    "machbase-neo",
 		Subject:   loginName,
+		Audience:  jwt.ClaimStrings{jwtAccessAudience},
 		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtConf.AtDuration)),
 		NotBefore: jwt.NewNumericDate(time.Now()),
 		IssuedAt:  jwt.NewNumericDate(time.Now()),
@@ -242,6 +294,10 @@ func NewClaim(loginName string) Claim {
 
 func NewClaimForRefresh(claim Claim) Claim {
 	c := NewClaim(claim.Subject)
+	c.Audience = jwt.ClaimStrings{jwtRefreshAudience}
+	if len(claim.Audience) == 2 && strings.HasPrefix(claim.Audience[1], jwtSessionPrefix) {
+		c.Audience = append(c.Audience, claim.Audience[1])
+	}
 	c.ExpiresAt = jwt.NewNumericDate(time.Now().Add(jwtConf.RtDuration))
 	return c
 }
@@ -397,7 +453,12 @@ func (ec *EllipticCurve) Test(privKey *ecdsa.PrivateKey, pubKey *ecdsa.PublicKey
 func (s *Server) listSshKeys(ctx context.Context) ([]*AuthorizedSshKey, error) {
 	// typ exists for compatibility with ssh key types.
 	user := "sys"
-	if c, ok := ctx.(*gin.Context); ok {
+	if request, ok := ctx.Value(httpRPCRequestKey{}).(httpRPCRequest); ok {
+		if !request.authenticated {
+			return nil, fmt.Errorf("unauthenticated")
+		}
+		user = request.jwtUser
+	} else if c, ok := ctx.(*gin.Context); ok {
 		claim, ok := s.httpd.getJwtClaim(c)
 		if !ok || claim == nil {
 			return nil, fmt.Errorf("unauthenticated")
@@ -628,7 +689,12 @@ func (s *Server) AddAuthorizedSshKey(ctx context.Context, user string, rawKey st
 // return: null on success
 func (s *Server) deleteSshKey(ctx context.Context, fingerprint string) error {
 	user := "sys"
-	if c, ok := ctx.(*gin.Context); ok {
+	if request, ok := ctx.Value(httpRPCRequestKey{}).(httpRPCRequest); ok {
+		if !request.authenticated {
+			return fmt.Errorf("unauthenticated")
+		}
+		user = request.jwtUser
+	} else if c, ok := ctx.(*gin.Context); ok {
 		claim, ok := s.httpd.getJwtClaim(c)
 		if !ok || claim == nil {
 			return fmt.Errorf("unauthenticated")
@@ -711,8 +777,14 @@ type ShutdownResponse struct {
 //
 // return: shutdown status
 func (s *Server) Shutdown(ctx context.Context) (*ShutdownResponse, error) {
-	if ctx, ok := ctx.(*gin.Context); ok {
-		remoteAddr := ctx.RemoteIP()
+	var remoteAddr string
+	isHTTP := false
+	if request, ok := ctx.Value(httpRPCRequestKey{}).(httpRPCRequest); ok {
+		remoteAddr, isHTTP = request.remoteIP, true
+	} else if c, ok := ctx.(*gin.Context); ok {
+		remoteAddr, isHTTP = c.RemoteIP(), true
+	}
+	if isHTTP {
 		isTcpLocal := false
 		switch remoteAddr {
 		case "127.0.0.1":
@@ -723,13 +795,13 @@ func (s *Server) Shutdown(ctx context.Context) (*ShutdownResponse, error) {
 		if !isTcpLocal {
 			return nil, fmt.Errorf("remote shutdown not allowed")
 		}
-		booter.NotifySignal()
+		s.requestShutdown()
 		return nil, nil
 	}
 	tick := time.Now()
 	rsp := &ShutdownResponse{}
 
-	booter.NotifySignal()
+	s.requestShutdown()
 	rsp.Success, rsp.Reason = true, "success"
 	rsp.Elapse = time.Since(tick).String()
 	return rsp, nil

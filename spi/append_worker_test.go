@@ -109,6 +109,44 @@ func TestAppendWorkerKeyNormalization(t *testing.T) {
 	require.Equal(t, "sensor", table)
 }
 
+func TestAppendWorkerAppendContextCancellation(t *testing.T) {
+	worker := newAppendWorkerForTest("sensor")
+	worker.appendC = make(chan []any, 1)
+	require.NoError(t, worker.AppendContext(context.Background(), "first"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- worker.AppendContext(ctx, "second") }()
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("blocked append did not stop")
+	}
+	require.Equal(t, []any{"first"}, <-worker.appendC)
+	require.ErrorIs(t, worker.AppendContext(ctx, "third"), context.Canceled)
+	require.Empty(t, worker.appendC)
+}
+
+func TestGetAppendWorkerCancelsWhileRegistryLocked(t *testing.T) {
+	appendersLock.Lock()
+	defer appendersLock.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := GetAppendWorker(ctx, "", "", "sensor")
+		result <- err
+	}()
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("registry wait did not stop")
+	}
+}
+
 func TestAppenderWithWorkerInputColumnsUpperCase(t *testing.T) {
 	worker := newAppendWorkerForTest("sensor")
 

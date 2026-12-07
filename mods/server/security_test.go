@@ -315,6 +315,31 @@ func TestJwtMemCacheLifecycle(t *testing.T) {
 	require.Empty(t, value)
 }
 
+func TestJwtRefreshCacheExpiryAndRotation(t *testing.T) {
+	cache := NewJwtCache()
+	cache.SetRefreshTokenUntil("expired", "old", time.Now().Add(-time.Second))
+	cache.SetRefreshTokenUntil("current", "current-token", time.Now().Add(time.Hour))
+	_, ok := cache.GetRefreshToken("expired")
+	require.False(t, ok)
+	require.False(t, cache.ReplaceRefreshToken("current", "wrong", "new", "new-token", time.Now().Add(time.Hour)))
+	value, ok := cache.GetRefreshToken("current")
+	require.True(t, ok)
+	require.Equal(t, "current-token", value)
+	require.True(t, cache.ReplaceRefreshToken("current", "current-token", "new", "new-token", time.Now().Add(time.Hour)))
+	_, ok = cache.GetRefreshToken("current")
+	require.False(t, ok)
+	value, ok = cache.GetRefreshToken("new")
+	require.True(t, ok)
+	require.Equal(t, "new-token", value)
+
+	mem := cache.(*jwtMemCache)
+	cache.SetRefreshTokenUntil("stale", "stale-token", time.Now().Add(-time.Second))
+	mem.nextPrune = time.Now().Add(-time.Second)
+	cache.SetRefreshTokenUntil("active", "active-token", time.Now().Add(time.Hour))
+	_, ok = mem.rtTable["stale"]
+	require.False(t, ok)
+}
+
 func TestNewClaimEmpty(t *testing.T) {
 	claim := NewClaimEmpty()
 	require.NotNil(t, claim)

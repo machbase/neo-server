@@ -124,6 +124,10 @@ HTTP DSL `< /data/payload.json` uses the supplied workspace reader.
   or read before the response starts, the JSON error `reason` includes the
   cause. A read failure after the response has started aborts the connection
   instead of ending the response normally.
+- File POST requests stream directly to the destination and truncate an existing
+  file before the body is fully received. Readers may see partial content;
+  failed or interrupted writes may leave an empty or partial file. Clients must
+  coordinate simultaneous writes to the same file.
 - The public static paths keep a generic `404` without host paths or OS error
   details; unexpected failures other than missing files are logged as warnings.
 

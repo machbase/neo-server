@@ -2,8 +2,8 @@ package server
 
 import (
 	"bufio"
-	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -84,26 +84,19 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 			errRsp(http.StatusInternalServerError, err.Error())
 			return
 		}
+		defer gr.Close()
 		in = bufio.NewReader(gr)
 	} else {
 		in = ctx.Request.Body
 	}
 
-	// Peek "db" from the JSON body ahead of connecting, since USE <db> must run
-	// right after the connection is established. CSV/NDJSON bodies have no such
-	// struct, so the "db" query parameter is their only way to select a database.
-	wr := WriteRequest{}
+	var jsonDecoder *jsonWriteDecoder
 	if format == "json" {
-		bs, err := io.ReadAll(in)
+		jsonDecoder, err = newJSONWriteDecoder(in)
 		if err != nil {
 			errRsp(http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := json.NewDecoder(bytes.NewBuffer(bs)).Decode(&wr); err != nil {
-			errRsp(http.StatusBadRequest, err.Error())
-			return
-		}
-		in = bytes.NewBuffer(bs)
 	}
 	// A "db.user.table"/"user.table" qualifier embedded in the URL path always
 	// takes precedence over the "db" query/body parameter, matching the append
@@ -111,7 +104,10 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 	pathDB, pathUser, pathTable := splitWriteTableName(tableName)
 	db := pathDB
 	if db == "" {
-		db = strString(ctx.Query("db"), wr.DB)
+		db = ctx.Query("db")
+		if db == "" && jsonDecoder != nil {
+			db = jsonDecoder.db
+		}
 	}
 	if db != "" {
 		if err := validateDatabaseName(db); err != nil {
@@ -129,7 +125,8 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 	if execUser != "" {
 		user = execUser
 	}
-	conn, err := spi.Connect(ctx, user)
+	requestCtx := ctx.Request.Context()
+	conn, err := svr.connectDatabase(requestCtx, user)
 	if err != nil {
 		svr.log.Warnf("query pooled connection unavailable: %s", err.Error())
 		rsp.Reason = "service unavailable"
@@ -141,7 +138,7 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 	defer conn.Close()
 
 	if db != "" {
-		if _, err := conn.ExecContext(ctx, "USE "+client.QuoteIdentifier(db)); err != nil {
+		if _, err := conn.ExecContext(requestCtx, "USE "+client.QuoteIdentifier(db)); err != nil {
 			errRsp(http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -159,7 +156,7 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 		descTableName = db + "." + descUser + "." + pathTable
 	}
 	var desc *spi.TableDescription
-	if rs := spi.ShowTable(ctx, conn, "MACHBASEDB", "SYS", descTableName, false); rs.Err() != nil {
+	if rs := spi.ShowTable(requestCtx, conn, "MACHBASEDB", "SYS", descTableName, false); rs.Err() != nil {
 		errRsp(http.StatusInternalServerError, fmt.Sprintf("fail to get table info '%s', %s", tableName, rs.Err().Error()))
 		return
 	} else {
@@ -178,6 +175,7 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 	var appender spi.Appender
 	var recNo int
 	var insertQuery string
+	var jsonTypes []api.DataType
 
 	if method == "append" {
 		// A "user.table" qualifier embedded in the path takes precedence over the
@@ -186,7 +184,7 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 		if apUser == "" {
 			apUser = user
 		}
-		if aw, err := spi.GetAppendWorker(ctx, db, apUser, pathTable); err != nil {
+		if aw, err := spi.GetAppendWorker(requestCtx, db, apUser, pathTable); err != nil {
 			errRsp(http.StatusInternalServerError, err.Error())
 			return
 		} else {
@@ -200,6 +198,14 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 			colTypes = colTypes[1:]
 		}
 
+		if jsonDecoder != nil {
+			jsonTypes, err = jsonWriteColumnTypes(jsonDecoder.columns, appender.Columns(), tableName)
+			if err != nil {
+				errRsp(http.StatusBadRequest, err.Error())
+				return
+			}
+			appender = appender.WithInputColumns(jsonDecoder.columns...)
+		}
 		codecOpts = append(codecOpts,
 			opts.InputStream(in),
 			opts.Columns(colNames...),
@@ -208,24 +214,17 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 	} else { // insert
 		var columnNames []string
 		var columnTypes []api.DataType
-		if wr.Data != nil && len(wr.Data.Columns) > 0 {
-			columnNames = wr.Data.Columns
-			columnTypes = make([]api.DataType, 0, len(columnNames))
+		if jsonDecoder != nil {
+			columnNames = jsonDecoder.columns
+			columnTypes, err = jsonWriteColumnTypes(columnNames, desc.Columns, tableName)
+			if err != nil {
+				errRsp(http.StatusBadRequest, err.Error())
+				return
+			}
+			jsonTypes = columnTypes
 			_hold := make([]string, 0, len(columnNames))
-			for _, colName := range columnNames {
+			for range columnNames {
 				_hold = append(_hold, "?")
-				_type := api.ColumnTypeUnknown
-				for _, d := range desc.Columns {
-					if d.Name == strings.ToUpper(colName) {
-						_type = d.Type
-						break
-					}
-				}
-				if _type == api.ColumnTypeUnknown {
-					errRsp(http.StatusBadRequest, fmt.Sprintf("column %q not found in the table %q", colName, tableName))
-					return
-				}
-				columnTypes = append(columnTypes, _type.DataType())
 			}
 			valueHolder := strings.Join(_hold, ",")
 			insertQuery = fmt.Sprintf("INSERT INTO %s(%s) VALUES(%s)", tableName, strings.Join(columnNames, ","), valueHolder)
@@ -248,7 +247,18 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 		)
 	}
 
-	decoder := codec.NewDecoder(format, codecOpts...)
+	var decoder interface {
+		NextRow() ([]any, []string, error)
+	}
+	if jsonDecoder != nil {
+		jsonDecoder.columnTypes = jsonTypes
+		jsonDecoder.tableName = tableName
+		jsonDecoder.timeformat = timeformat
+		jsonDecoder.timeLocation = timeLocation
+		decoder = jsonDecoder
+	} else {
+		decoder = codec.NewDecoder(format, codecOpts...)
+	}
 
 	if decoder == nil {
 		errRsp(http.StatusInternalServerError, "codec not found")
@@ -258,6 +268,10 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 	var prevCols []string
 	var hasProcessedHeader bool
 	for {
+		if err := requestCtx.Err(); err != nil {
+			errRsp(http.StatusInternalServerError, err.Error())
+			return
+		}
 		vals, cols, err := decoder.NextRow()
 		if err != nil {
 			if err != io.EOF {
@@ -279,7 +293,7 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 				}
 				insertQuery = fmt.Sprintf("INSERT INTO %s(%s) VALUES(%s)", tableName, strings.Join(cols, ","), strings.Join(_hold, ","))
 			}
-			if _, err := conn.ExecContext(ctx, insertQuery, vals...); err != nil {
+			if _, err := conn.ExecContext(requestCtx, insertQuery, vals...); err != nil {
 				errRsp(http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -288,7 +302,14 @@ func (svr *httpd) handleWrite(ctx *gin.Context) {
 				appender = appender.WithInputColumns(cols...)
 				hasProcessedHeader = true
 			}
-			err = appender.Append(vals...)
+			contextAppender, ok := appender.(interface {
+				AppendContext(context.Context, ...any) error
+			})
+			if !ok {
+				errRsp(http.StatusInternalServerError, "appender does not support cancellation")
+				return
+			}
+			err = contextAppender.AppendContext(requestCtx, vals...)
 			if err != nil {
 				errRsp(http.StatusInternalServerError, err.Error())
 				return
@@ -348,7 +369,8 @@ func (svr *httpd) handleFileWrite(ctx *gin.Context) {
 	if execUser != "" {
 		user = execUser
 	}
-	conn, err := spi.Connect(ctx, user)
+	requestCtx := ctx.Request.Context()
+	conn, err := svr.connectDatabase(requestCtx, user)
 	if err != nil {
 		rsp.Reason = err.Error()
 		rsp.Elapse = time.Since(tick).String()
@@ -358,7 +380,7 @@ func (svr *httpd) handleFileWrite(ctx *gin.Context) {
 	defer conn.Close()
 
 	if db != "" {
-		if _, err := conn.ExecContext(ctx, "USE "+client.QuoteIdentifier(db)); err != nil {
+		if _, err := conn.ExecContext(requestCtx, "USE "+client.QuoteIdentifier(db)); err != nil {
 			rsp.Reason = err.Error()
 			rsp.Elapse = time.Since(tick).String()
 			ctx.JSON(http.StatusInternalServerError, rsp)
@@ -366,7 +388,7 @@ func (svr *httpd) handleFileWrite(ctx *gin.Context) {
 		}
 	}
 
-	tableType, err := spi.QueryTableType(ctx, conn, tableName)
+	tableType, err := spi.QueryTableType(requestCtx, conn, tableName)
 	if err != nil {
 		rsp.Reason = err.Error()
 		rsp.Elapse = time.Since(tick).String()
@@ -392,7 +414,7 @@ func (svr *httpd) handleFileWrite(ctx *gin.Context) {
 		descTableName = db + "." + descUser + "." + pathTable
 	}
 	var desc *spi.TableDescription
-	if rs := spi.ShowTable(ctx, conn, "MACHBASEDB", "SYS", descTableName, false); rs.Err() != nil {
+	if rs := spi.ShowTable(requestCtx, conn, "MACHBASEDB", "SYS", descTableName, false); rs.Err() != nil {
 		err = rs.Err()
 		rsp.Reason = fmt.Sprintf("fail to get table info '%s', %s", tableName, err.Error())
 		rsp.Elapse = time.Since(tick).String()
@@ -539,7 +561,7 @@ func (svr *httpd) handleFileWrite(ctx *gin.Context) {
 
 	insertQuery := fmt.Sprintf("INSERT INTO %s(%s) VALUES(%s)", tableName, strings.Join(columns, ","), strings.Join(holders, ","))
 
-	if _, err := conn.ExecContext(ctx, insertQuery, values...); err != nil {
+	if _, err := conn.ExecContext(requestCtx, insertQuery, values...); err != nil {
 		rsp.Reason = err.Error()
 		rsp.Elapse = time.Since(tick).String()
 		ctx.JSON(http.StatusInternalServerError, rsp)
@@ -574,7 +596,8 @@ func (svr *httpd) handleLineProtocol(ctx *gin.Context) {
 }
 
 func (svr *httpd) handleLineWrite(ctx *gin.Context) {
-	conn, err := spi.Connect(ctx, "sys")
+	requestCtx := ctx.Request.Context()
+	conn, err := svr.connectDatabase(requestCtx, "sys")
 	if err != nil {
 		ctx.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
@@ -583,7 +606,7 @@ func (svr *httpd) handleLineWrite(ctx *gin.Context) {
 
 	dbName := ctx.Query("db")
 	var desc *spi.TableDescription
-	if rs := spi.ShowTable(ctx, conn, "MACHBASEDB", "SYS", dbName, false); rs.Err() != nil {
+	if rs := spi.ShowTable(requestCtx, conn, "MACHBASEDB", "SYS", dbName, false); rs.Err() != nil {
 		ctx.JSON(
 			http.StatusBadRequest,
 			gin.H{"error": fmt.Sprintf("column error: %s", rs.Err().Error())})
@@ -668,7 +691,7 @@ func (svr *httpd) handleLineWrite(ctx *gin.Context) {
 			return
 		}
 
-		result := spi.WriteLineProtocol(ctx, conn, dbName, desc.Columns, measurement, fields, tags, ts)
+		result := spi.WriteLineProtocol(requestCtx, conn, dbName, desc.Columns, measurement, fields, tags, ts)
 		if err := result.Err(); err != nil {
 			svr.log.Warnf("lineprotocol fail: %s", err.Error())
 			ctx.JSON(
