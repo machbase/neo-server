@@ -16,6 +16,9 @@ import (
 type catalogQuery struct {
 	cols []Column
 	run  func(s *session, params []any) (Result, *pgError)
+	// paramOIDs, when set, are the parameter types reported to the client
+	// instead of the defaults of catalogParamOIDs.
+	paramOIDs []uint32
 }
 
 // joinTokens joins the normalized token values with single spaces.
@@ -31,6 +34,9 @@ func joinTokens(toks []token) string {
 func matchCatalog(toks []token) *catalogQuery {
 	toks = trimSemicolon(toks)
 	if len(toks) >= 4 && toks[0].Kind == tokWord && toks[0].Value == "with" {
+		if cq := matchAsyncpgTypes(joinTokens(toks)); cq != nil {
+			return cq
+		}
 		return systemCatalogQuery(toks)
 	}
 	if len(toks) < 4 || toks[0].Kind != tokWord || toks[0].Value != "select" {
@@ -150,6 +156,9 @@ func matchCatalog(toks []token) *catalogQuery {
 				return newStaticResult(cols), nil
 			},
 		}
+	}
+	if cq := matchMetadata(toks, q); cq != nil {
+		return cq
 	}
 	return systemCatalogQuery(toks)
 }
@@ -309,6 +318,7 @@ func columnItemName(item []token) string {
 type tableInfo struct {
 	name string
 	id   int64
+	typ  int64 // M$SYS_TABLES.TYPE
 }
 
 // listTables returns the user tables owned by the session user. Internal
@@ -324,7 +334,7 @@ func (s *session) listTables() ([]tableInfo, *pgError) {
 	if !ok {
 		return nil, newError(codeInternalError, "unexpected user id %v", rows[0][0])
 	}
-	rows, perr = s.queryRows(ctx, "SELECT NAME, ID FROM M$SYS_TABLES WHERE USER_ID = "+strconv.FormatInt(uid, 10)+" ORDER BY NAME")
+	rows, perr = s.queryRows(ctx, "SELECT NAME, ID, TYPE FROM M$SYS_TABLES WHERE USER_ID = "+strconv.FormatInt(uid, 10)+" ORDER BY NAME")
 	if perr != nil {
 		return nil, perr
 	}
@@ -341,7 +351,11 @@ func (s *session) listTables() ([]tableInfo, *pgError) {
 		if !ok {
 			continue
 		}
-		tables = append(tables, tableInfo{name: name, id: id})
+		t := tableInfo{name: name, id: id}
+		if len(row) > 2 {
+			t.typ, _ = catalogInt(row[2])
+		}
+		tables = append(tables, t)
 	}
 	return tables, nil
 }
@@ -561,30 +575,18 @@ func columnsQuery(q string) *catalogQuery {
 			if perr != nil {
 				return nil, perr
 			}
-			ctx := context.Background()
 			var rows [][]any
 			for _, t := range tables {
-				tcols, perr := s.queryRows(ctx, "SELECT NAME, TYPE, LENGTH, PRECISION, SCALE FROM M$SYS_COLUMNS WHERE TABLE_ID = "+strconv.FormatInt(t.id, 10)+" ORDER BY ID")
+				tcols, perr := s.tableColumns(t)
 				if perr != nil {
 					return nil, perr
 				}
 				tname := pgColumnName(t.name)
 				for _, c := range tcols {
-					if len(c) < 5 || c[0] == nil {
-						continue
-					}
-					cname := valueString(c[0], nil)
-					if strings.HasPrefix(cname, "_") {
-						continue
-					}
-					typ, _ := catalogInt(c[1])
-					length, _ := catalogInt(c[2])
-					precision, _ := catalogInt(c[3])
-					scale, _ := catalogInt(c[4])
 					rows = append(rows, []any{
-						pgColumnName(cname),
-						formatType(api.ColumnType(typ), length, precision, scale),
-						nil, false, tname, nil, "", nil, nil,
+						pgColumnName(c.name),
+						formatType(c.typ, c.length, c.precision, c.scale),
+						nil, c.notNull(), tname, nil, "", nil, nil,
 					})
 				}
 			}
@@ -596,19 +598,28 @@ func columnsQuery(q string) *catalogQuery {
 // formatType returns the PostgreSQL format_type() name of a Machbase column
 // type, consistent with the OIDs used in RowDescription (§6).
 func formatType(typ api.ColumnType, length, precision, scale int64) string {
+	return formatPgType(machColumnType(typ, length, precision, scale))
+}
+
+// machColumnType returns the PG type of a Machbase column described by
+// M$SYS_COLUMNS.
+func machColumnType(typ api.ColumnType, length, precision, scale int64) pgType {
 	size := length
-	sqlType := typ.ToSqlType()
 	switch typ {
 	case api.ColumnTypeText, api.ColumnTypeClob:
-		return "text"
+		return pgType{OID: oidText, Size: -1, TypeMod: -1}
 	case api.ColumnTypeBlob, api.ColumnTypeBinary:
-		return "bytea"
+		return pgType{OID: oidBytea, Size: -1, TypeMod: -1}
 	case api.ColumnTypeJSON:
-		return "json"
+		return pgType{OID: oidJSON, Size: -1, TypeMod: -1}
 	case api.ColumnTypeDecimal:
 		size = precision
 	}
-	t := pgTypeOf(Column{Type: sqlType, Size: int(size), Scale: int(scale)})
+	return pgTypeOf(Column{Type: typ.ToSqlType(), Size: int(size), Scale: int(scale)})
+}
+
+// formatPgType returns the format_type() name of t.
+func formatPgType(t pgType) string {
 	switch t.OID {
 	case oidBool:
 		return "boolean"

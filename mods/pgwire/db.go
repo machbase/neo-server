@@ -74,7 +74,22 @@ type DBConn interface {
 	SessionID() uint64
 	// Alive reports whether the connection can still be used.
 	Alive() bool
+	// Append opens an appender that writes rows to the named columns of
+	// table with the Machbase append protocol.
+	Append(ctx context.Context, table string, columns []string) (Appender, error)
 	Close() error
+}
+
+// Appender writes rows with the Machbase append protocol. Rows are sent in
+// batches; errors reported by the server surface on Close.
+type Appender interface {
+	// Append queues one row with a value for each column. An error means
+	// that the row was rejected, or that the connection failed when the
+	// DBConn is no longer alive.
+	Append(values []any) error
+	// Close flushes the queued rows and returns the numbers of rows that
+	// the server stored and rejected.
+	Close() (success, fail int64, err error)
 }
 
 // Connector opens a dedicated Machbase connection authenticated with the
@@ -211,6 +226,44 @@ func (c *machnetConn) Close() error {
 	err := c.conn.Disconnect()
 	_ = c.env.Finalize()
 	return err
+}
+
+func (c *machnetConn) Append(ctx context.Context, table string, columns []string) (Appender, error) {
+	stmt, err := c.conn.AllocStmt()
+	if err != nil {
+		code, msg := c.conn.Error()
+		return nil, dbError(code, msg, err)
+	}
+	if err := stmt.AppendOpenColumns(table, columns, 0); err != nil {
+		code, msg := stmt.Error()
+		_ = stmt.Free()
+		return nil, dbError(code, msg, err)
+	}
+	return &machnetAppender{stmt: stmt, columns: columns}, nil
+}
+
+type machnetAppender struct {
+	stmt    *machnet.StmtHandle
+	columns []string
+	closed  bool
+}
+
+func (a *machnetAppender) Append(values []any) error {
+	return a.stmt.AppendData(nil, a.columns, values, nil)
+}
+
+func (a *machnetAppender) Close() (int64, int64, error) {
+	if a.closed {
+		return 0, 0, nil
+	}
+	a.closed = true
+	success, fail, err := a.stmt.AppendClose()
+	if err != nil {
+		code, msg := a.stmt.Error()
+		err = dbError(code, msg, err)
+	}
+	_ = a.stmt.Free()
+	return success, fail, err
 }
 
 // machnetPrepared keeps one native statement handle prepared for reuse.

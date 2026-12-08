@@ -545,7 +545,7 @@ func (be *binaryEncoder) encode(v any, oid uint32) ([]byte, error) {
 			}
 			return []byte{0}, nil
 		}
-	case oidText, oidVarchar, oidJSON, oidName, oidBpchar:
+	case oidText, oidVarchar, oidJSON, oidName, oidBpchar, oidChar:
 		switch s := v.(type) {
 		case string:
 			return []byte(s), nil

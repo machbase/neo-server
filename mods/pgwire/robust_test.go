@@ -337,7 +337,7 @@ func TestStats(t *testing.T) {
 	c.send(t, &pgproto3.Query{String: "select * from t"})
 	c.untilReady(t)
 	// multiple statements are an error
-	c.send(t, &pgproto3.Query{String: "begin; commit"})
+	c.send(t, &pgproto3.Query{String: "begin; select * from t"})
 	c.untilReady(t)
 	c.send(t, &pgproto3.Parse{Query: "select * from t"}, &pgproto3.Bind{},
 		&pgproto3.Execute{}, &pgproto3.Sync{})

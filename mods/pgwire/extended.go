@@ -43,6 +43,7 @@ const (
 	stmtControl          // answered by the listener (parseControl)
 	stmtCatalog          // catalog query answered by the listener
 	stmtDeclare          // DECLARE CURSOR over an engine query
+	stmtCopy             // COPY FROM STDIN or TO STDOUT
 )
 
 // prepStmt is a statement created by a Parse message.
@@ -53,6 +54,7 @@ type prepStmt struct {
 	toks []token
 	ctl  control // DECLARE options for stmtDeclare
 	cat  *catalogQuery
+	copy *copyStmt
 
 	prep      Prepared
 	positions []int // Machbase parameter -> PG parameter index
@@ -170,7 +172,7 @@ func (s *session) handleParse(m *pgproto3.Parse) *pgError {
 			// stream_results is enabled.
 			if cat := matchCatalog(tokenize(st.sql[ctl.pos:])); cat != nil {
 				st.cat = cat
-				oids, perr := catalogParamOIDs(st.sql, m.ParameterOIDs)
+				oids, perr := cat.paramTypes(st.sql, m.ParameterOIDs)
 				if perr != nil {
 					return perr
 				}
@@ -185,10 +187,16 @@ func (s *session) handleParse(m *pgproto3.Parse) *pgError {
 			st.kind = stmtControl
 			st.paramOIDs = make([]uint32, len(m.ParameterOIDs))
 			copy(st.paramOIDs, m.ParameterOIDs)
+		case isCopyStatement(st.toks):
+			cs, perr := parseCopy(st.sql, st.toks)
+			if perr != nil {
+				return perr
+			}
+			st.kind, st.copy = stmtCopy, cs
 		default:
 			if cat := matchCatalog(st.toks); cat != nil {
 				st.kind, st.cat = stmtCatalog, cat
-				oids, perr := catalogParamOIDs(st.sql, m.ParameterOIDs)
+				oids, perr := cat.paramTypes(st.sql, m.ParameterOIDs)
 				if perr != nil {
 					return perr
 				}
@@ -221,6 +229,14 @@ func (s *session) handleParse(m *pgproto3.Parse) *pgError {
 	s.stmts[m.Name] = st
 	s.be.Send(&pgproto3.ParseComplete{})
 	return nil
+}
+
+// paramTypes returns the parameter types of a catalog statement.
+func (cq *catalogQuery) paramTypes(sql string, clientOIDs []uint32) ([]uint32, *pgError) {
+	if cq.paramOIDs != nil {
+		return append([]uint32(nil), cq.paramOIDs...), nil
+	}
+	return catalogParamOIDs(sql, clientOIDs)
 }
 
 // catalogParamOIDs returns the parameter types of a catalog query, which
@@ -515,6 +531,12 @@ func (s *session) startPortal(p *portal) *pgError {
 			return perr
 		}
 		p.res = res
+	case stmtCopy:
+		tag, perr := s.runCopy(st.copy)
+		if perr != nil {
+			return perr
+		}
+		finish(tag)
 	case stmtEngine, stmtDeclare:
 		var res Result
 		if st.cat != nil {

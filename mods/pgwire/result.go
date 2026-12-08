@@ -74,8 +74,14 @@ func rowDescription(cols []Column, formats []int16) *pgproto3.RowDescription {
 	fields := make([]pgproto3.FieldDescription, len(cols))
 	for i, c := range cols {
 		t := pgTypeOf(c)
+		name := c.Name
+		if c.OID == 0 {
+			// Only engine labels follow the Machbase case folding; the
+			// listener's own columns already carry PG names.
+			name = pgColumnName(name)
+		}
 		fields[i] = pgproto3.FieldDescription{
-			Name:         []byte(pgColumnName(c.Name)),
+			Name:         []byte(name),
 			DataTypeOID:  t.OID,
 			DataTypeSize: t.Size,
 			TypeModifier: t.TypeMod,

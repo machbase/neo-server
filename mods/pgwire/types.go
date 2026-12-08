@@ -18,6 +18,7 @@ const (
 	oidUnspecified uint32 = 0
 	oidBool        uint32 = 16
 	oidBytea       uint32 = 17
+	oidChar        uint32 = 18
 	oidName        uint32 = 19
 	oidInt8        uint32 = 20
 	oidInt2        uint32 = 21
@@ -44,6 +45,8 @@ const (
 	oidFloat4Array uint32 = 1021
 	oidFloat8Array uint32 = 1022
 	oidNumericArr  uint32 = 1231
+	oidTextArray   uint32 = 1009
+	oidOIDArray    uint32 = 1028
 )
 
 // pgType describes how a Machbase column is exposed to PG clients.

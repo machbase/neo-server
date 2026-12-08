@@ -63,11 +63,16 @@ func canonicalParamName(name string) string {
 	return lname
 }
 
-// isUTF8Name reports whether name is an accepted spelling of UTF-8.
+// isUTF8Name reports whether name is an accepted spelling of UTF-8. Like
+// PostgreSQL, non-alphanumeric characters are ignored, so asyncpg's "'utf-8'"
+// is accepted.
 func isUTF8Name(name string) bool {
-	n := strings.ToLower(strings.TrimSpace(name))
-	n = strings.ReplaceAll(n, "-", "")
-	n = strings.ReplaceAll(n, "_", "")
+	n := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			return r
+		}
+		return -1
+	}, strings.ToLower(name))
 	return n == "utf8" || n == "unicode"
 }
 
@@ -124,10 +129,31 @@ func (p *sessionParams) setParam(name, value string) (string, error) {
 				"standard_conforming_strings must be on")
 		}
 		return "", nil
+	case "statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout":
+		// Timeouts are not enforced; only the default (disabled) is accepted.
+		if !isZeroDuration(value) {
+			return "", newError(codeFeatureNotSupported,
+				"parameter %q is not supported, only 0 (disabled) is accepted", strings.ToLower(name))
+		}
+		return "", nil
 	default:
 		return "", newError(codeFeatureNotSupported,
 			"parameter %q is not supported", name)
 	}
+}
+
+// isZeroDuration reports whether value is a zero PG duration, e.g. "0",
+// "0ms" or "0s".
+func isZeroDuration(value string) bool {
+	v := strings.ToLower(strings.TrimSpace(value))
+	for _, unit := range []string{"us", "ms", "s", "min", "h", "d"} {
+		if n := strings.TrimSpace(strings.TrimSuffix(v, unit)); n != v {
+			v = n
+			break
+		}
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	return err == nil && f == 0
 }
 
 func isOn(value string) bool {
@@ -171,6 +197,8 @@ func (s *session) paramValue(name string) (string, bool) {
 		return "on", true
 	case "extra_float_digits":
 		return s.params.extraFloatDigits, true
+	case "statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout":
+		return "0", true
 	case "transaction_isolation", "transaction isolation level", "default_transaction_isolation":
 		return "read committed", true
 	case "transaction_read_only", "default_transaction_read_only", "in_hot_standby":
@@ -216,6 +244,7 @@ const (
 	ctlFetch
 	ctlMove
 	ctlClose
+	ctlUnlisten
 )
 
 // control is a parsed control statement.
@@ -336,7 +365,7 @@ func (s *session) parseControl(toks []token) control {
 	m := &tokenMatcher{toks: toks}
 	first, _ := m.word("begin", "start", "commit", "end", "rollback", "abort",
 		"savepoint", "release", "set", "reset", "show", "select", "deallocate", "discard",
-		"declare", "fetch", "move", "close")
+		"declare", "fetch", "move", "close", "unlisten")
 	switch first {
 	case "begin", "start":
 		tag := "BEGIN"
@@ -443,6 +472,17 @@ func (s *session) parseControl(toks []token) control {
 		return parseFetch(m, first)
 	case "close":
 		return parseClose(m)
+	case "unlisten":
+		// LISTEN is not supported, so there is never anything to stop.
+		if !m.punct("*") {
+			if _, ok := m.name(); !ok {
+				return control{}
+			}
+		}
+		if !m.done() {
+			return control{}
+		}
+		return control{kind: ctlUnlisten, tag: "UNLISTEN"}
 	}
 	return control{}
 }
@@ -606,6 +646,9 @@ func (s *session) matchSelectValue(rest []token) control {
 	case "pg_backend_pid()", "pg_catalog.pg_backend_pid()":
 		pid := int32(s.pid)
 		return control{kind: ctlSelectValue, tag: "SELECT 1", label: "pg_backend_pid", num: &pid}
+	case "pg_advisory_unlock_all()", "pg_catalog.pg_advisory_unlock_all()":
+		// Advisory locks do not exist; the function returns void.
+		return control{kind: ctlSelectValue, tag: "SELECT 1", label: "pg_advisory_unlock_all"}
 	case "current_user", "session_user", "user":
 		return control{kind: ctlSelectValue, tag: "SELECT 1", label: sb.String(), text: s.user}
 	case "current_setting($)", "pg_catalog.current_setting($)":

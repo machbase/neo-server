@@ -119,6 +119,14 @@ func fmtType(v any) string {
 		return "ReadyForQuery"
 	case *pgproto3.NoticeResponse:
 		return "NoticeResponse"
+	case *pgproto3.CopyInResponse:
+		return "CopyInResponse"
+	case *pgproto3.CopyOutResponse:
+		return "CopyOutResponse"
+	case *pgproto3.CopyData:
+		return "CopyData"
+	case *pgproto3.CopyDone:
+		return "CopyDone"
 	}
 	return "other"
 }

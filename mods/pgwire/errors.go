@@ -36,6 +36,11 @@ const (
 	codeIdleSessionTimeout      = "57P05"
 	codeIdleInTxTimeout         = "25P03"
 	codeInternalError           = "XX000"
+	codeDataException           = "22000"
+	codeStringDataRightTrunc    = "22001"
+	codeBadCopyFileFormat       = "22P04"
+	codeDuplicateColumn         = "42701"
+	codeProgramLimitExceeded    = "54000"
 
 	severityError   = "ERROR"
 	severityFatal   = "FATAL"
@@ -61,6 +66,7 @@ type pgError struct {
 	Message  string
 	Detail   string
 	Hint     string
+	Where    string
 	// Fatal means the session must be terminated after reporting the error.
 	Fatal bool
 }
@@ -81,6 +87,7 @@ func (e *pgError) response() *pgproto3.ErrorResponse {
 		Message:             e.Message,
 		Detail:              e.Detail,
 		Hint:                e.Hint,
+		Where:               e.Where,
 	}
 }
 

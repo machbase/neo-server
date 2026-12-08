@@ -12,7 +12,8 @@ connection.
 > not translated. Only the small set of driver bootstrap / reflection queries
 > that drivers issue on their own is answered by the listener.
 
-Machbase `APPEND` remains available only through neo-client / native APIs.
+Machbase `APPEND` is available through `COPY ... FROM STDIN` (see [COPY](#copy-bulk-load-and-export))
+and through neo-client / native APIs.
 
 ## Configuration
 
@@ -51,6 +52,14 @@ TLS uses the server certificate of machbase-neo. Only protocol 3.0 is supported.
   result column name. Only these exact PostgreSQL forms are intercepted;
   Machbase native functions such as `CURRENT_USER()` (returns `SYS`) and
   `DATABASE()` are passed to the engine unchanged, also inside larger queries.
+- `statement_timeout`, `lock_timeout`, and `idle_in_transaction_session_timeout`
+  accept only zero (`0`, `0ms`, `0s`, ...), at startup, in `SET`, and in
+  `RESET`; `SHOW` returns `0`. Nonzero values fail with `0A000`.
+- A simple query with several statements is rejected with `0A000`, unless
+  every statement is a session control statement handled by the listener
+  (`SET`, `RESET`, `SHOW`, `BEGIN`/`COMMIT`, `CLOSE ALL`, `UNLISTEN`,
+  `SELECT pg_advisory_unlock_all()`, ...). Such scripts, like the asyncpg pool
+  connection reset, run statement by statement.
 
 ## Placeholders
 
@@ -130,6 +139,54 @@ for chunk in pd.read_sql("select * from example",
 df.to_sql("example", engine, if_exists="append", index=False)  # existing table only
 ```
 
+## COPY (bulk load and export)
+
+`COPY ... FROM STDIN` loads rows through the Machbase **Append** API, and
+`COPY ... TO STDOUT` streams a query result. Both work with the simple and the
+extended query protocol (pgx `CopyFrom`/`CopyTo`, psycopg `cursor.copy()`,
+pgJDBC `CopyManager`).
+
+```sql
+COPY example (name, time, value) FROM STDIN                      -- text (default)
+COPY example FROM STDIN WITH (FORMAT csv, HEADER true)
+COPY example FROM STDIN (FORMAT binary)
+COPY example (name, value) FROM STDIN (FORMAT csv, ON_ERROR ignore)
+COPY example TO STDOUT (FORMAT csv, HEADER)
+COPY (select name, value from example where name = 'tag1') TO STDOUT BINARY
+```
+
+- Formats: `text`, `csv`, `binary`. Options: `FORMAT`, `DELIMITER`, `NULL`,
+  `HEADER` (`true`/`false`/`match`), `QUOTE`, `ESCAPE`, `ENCODING 'UTF8'`,
+  `ON_ERROR stop|ignore`; `FREEZE` and `LOG_VERBOSITY` are accepted and
+  ignored. The legacy (pre-9.0) option syntax is accepted too.
+- Not supported (`0A000`): server files and `PROGRAM`, `WHERE`, `FORCE_*`,
+  `DEFAULT`, `OIDS`, other encodings.
+- `COPY FROM` appends on a separate Machbase connection that lasts as long as
+  the COPY, because Machbase closes a connection on a server-side append
+  error. The PG session stays usable after any COPY error.
+- `COPY FROM` is **not transactional** (Append is not), even inside
+  `BEGIN ... COMMIT`: a failed COPY may have stored part of the rows. The error
+  detail reports how many rows were sent.
+- Errors include the position (`COPY t, line 3, column name`). Values that are
+  too long for a `varchar` column are rejected with `22001`; rows the server
+  rejects (e.g. a `NULL` tag name) end the COPY with an error.
+- `ON_ERROR ignore` (text/csv) skips rows with conversion errors and reports
+  them in a NOTICE.
+- Machbase stores an empty string as `NULL`.
+- Maximum row size: 128 MB.
+
+pandas `to_sql` with COPY (about 13x faster than the default `INSERT` path):
+
+```python
+def pg_copy(table, conn, keys, data_iter):
+    with conn.connection.dbapi_connection.cursor() as cur:
+        with cur.copy(f"COPY {table.name} ({', '.join(keys)}) FROM STDIN") as cp:
+            for row in data_iter:
+                cp.write_row(row)
+
+df.to_sql("example", engine, if_exists="append", index=False, method=pg_copy)
+```
+
 ## Catalog support
 
 The listener answers the catalog queries issued by drivers during bootstrap and
@@ -145,6 +202,39 @@ follow the select list and all columns are `text`. This lets GUI database
 tools connect and get past their type, extension, and role lookups, but their
 schema browser shows no tables: `pg_catalog` / `information_schema` are not
 emulated.
+
+Metadata queries of the following clients are recognized and answered from
+Machbase metadata (verified with pgJDBC 42.7.8 and psql 14):
+
+- JDBC `DatabaseMetaData`: `getCatalogs`, `getSchemas`, `getTables`,
+  `getColumns`, `getPrimaryKeys` (the tag name column of a tag table),
+  `getImportedKeys` / `getExportedKeys` (always empty), `getBestRowIdentifier`,
+  and `getTypeInfo`.
+- psql: `\dt [pattern]`, `\d name`, `\d+ name`, `\dn`, `\l`, and `\du`. The
+  table type is shown as `Machbase log table`, `Machbase tag table`, ...
+
+DBeaver: the PostgreSQL connection type browses the catalogs with queries that
+need a full `pg_class` / `pg_attribute` emulation and is not supported. Use a
+"Generic" JDBC connection with the pgJDBC driver
+(`jdbc:postgresql://host:5655/machbase`); it browses tables and columns
+through `DatabaseMetaData`.
+
+asyncpg: the type lookup that asyncpg issues for the unspecified parameter
+type of Machbase `VARCHAR` / `JSON` parameters is answered (the type is a
+domain over `text`, so pass `str` values), and so is the argument inlining of
+`copy_from_query()`.
+
+## Driver compatibility
+
+| Driver | Status |
+|---|---|
+| pgx v5 (Go) | Verified (simple/extended, text/binary, COPY, cancel) |
+| pgJDBC 42.7 (Java) | Verified (incl. `DatabaseMetaData`, `CopyManager`) |
+| psycopg 3 + SQLAlchemy 2 + pandas | Verified (`read_sql`, `read_sql_table`, `to_sql`) |
+| asyncpg 0.32 | Verified (params, `executemany`, transactions, cursors, COPY, pool) |
+| node-postgres `pg` 8.23 + `pg-copy-streams` | Verified, except multi-statement simple queries |
+| psql 14 | Verified (queries, meta-commands above) |
+| Npgsql (.NET), Grafana PostgreSQL data source | Not verified |
 
 ## Observability
 
@@ -168,12 +258,19 @@ emulated.
 | psycopg text | 1.03 s |
 | pandas `read_sql` | 1.94 s |
 
+Loading (100k rows, 4 columns, psycopg 3): pandas `to_sql` with COPY
+(`method=pg_copy` above) 0.55 s (~180k rows/s); default `to_sql`
+(`executemany`) ~14k rows/s.
+
 Server memory stays flat while streaming.
 
 ## Limitations
 
-- No `COPY`, SCRAM authentication, protocol 3.2, or `SCROLL` cursors.
-- `psql` meta-commands (`\d`, ...) and JDBC `DatabaseMetaData` are not supported.
+- No SCRAM authentication, protocol 3.2, or `SCROLL` cursors.
+- `psql` meta-commands other than those in [Catalog support](#catalog-support)
+  are not supported. GUI tools that read `pg_catalog` tables directly (DBeaver
+  PostgreSQL connection, pgAdmin) show no tables.
+- A simple query with several non-control statements is rejected.
 - `to_sql` cannot create tables; create them with Machbase DDL first.
-- Machbase `APPEND` is not exposed.
+- Machbase `APPEND` is exposed only through `COPY FROM STDIN`.
 - A client that stops reading results is only force-closed on server shutdown.

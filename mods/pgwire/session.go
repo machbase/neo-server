@@ -67,6 +67,11 @@ type session struct {
 	sid      uint64
 	execMu   sync.Mutex
 	running  bool
+	// copying is set while COPY FROM STDIN reads data from the client; a
+	// cancel request then sets copyCanceled instead of cancelling on
+	// Machbase.
+	copying      atomic.Bool
+	copyCanceled atomic.Bool
 
 	typeMap *pgtype.Map
 	stmts   map[string]*prepStmt
@@ -438,7 +443,8 @@ func (s *session) applyStartupParam(key, value string) *pgError {
 	}
 	switch strings.ToLower(key) {
 	case "application_name", "client_encoding", "datestyle", "timezone", "intervalstyle",
-		"extra_float_digits", "standard_conforming_strings":
+		"extra_float_digits", "standard_conforming_strings",
+		"statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout":
 		if _, err := s.params.setParam(key, value); err != nil {
 			pe := toPgError(err)
 			return &pgError{Severity: severityFatal, Code: pe.Code, Message: pe.Message, Fatal: true}
@@ -631,6 +637,19 @@ func (s *session) handleQuery(sql string) error {
 	switch {
 	case len(stmts) == 0:
 		s.be.Send(&pgproto3.EmptyQueryResponse{})
+	case len(stmts) > 1 && s.allControl(stmts):
+		// Scripts of session control statements only, such as the
+		// connection reset of asyncpg pools, run one by one.
+		for _, stmt := range stmts {
+			if perr := s.execStatement(stmt); perr != nil {
+				if perr.Fatal {
+					return s.fatal(perr)
+				}
+				s.sendError(perr)
+				s.failTx()
+				break
+			}
+		}
 	case len(stmts) > 1:
 		perr := newError(codeFeatureNotSupported, "multiple statements in a single query are not supported")
 		perr.Hint = "Send one statement per query."
@@ -649,6 +668,19 @@ func (s *session) handleQuery(sql string) error {
 		s.closePortals(false, false)
 	}
 	return s.readyForQuery()
+}
+
+// allControl reports whether every statement is a control statement that
+// the listener handles itself.
+func (s *session) allControl(stmts []string) bool {
+	for _, stmt := range stmts {
+		ctl := s.parseControl(tokenize(strings.TrimSpace(stmt)))
+		switch ctl.kind {
+		case ctlNone, ctlDeclare:
+			return false
+		}
+	}
+	return true
 }
 
 func (s *session) execStatement(stmt string) *pgError {
@@ -682,6 +714,14 @@ func (s *session) execStatement(stmt string) *pgError {
 			return perr
 		}
 		s.commandComplete(resultTag(tag, n))
+		return nil
+	}
+	if isCopyStatement(toks) {
+		tag, perr := s.execCopy(stmt, toks)
+		if perr != nil {
+			return perr
+		}
+		s.commandComplete(tag)
 		return nil
 	}
 	if cat := matchCatalog(toks); cat != nil {
@@ -861,6 +901,7 @@ func (s *session) execControl(ctl control, sql string) (Result, string, *pgError
 		if perr := s.closeCursor(ctl); perr != nil {
 			return nil, "", perr
 		}
+	case ctlUnlisten:
 	default:
 		return nil, "", newError(codeInternalError, "unhandled control statement")
 	}
@@ -900,7 +941,8 @@ func (s *session) resetParam(name string) *pgError {
 		s.params.timeZone, s.params.loc = defaultTimeZone, time.UTC
 	case "extra_float_digits":
 		s.params.extraFloatDigits = "1"
-	case "client_encoding", "datestyle", "intervalstyle", "standard_conforming_strings":
+	case "client_encoding", "datestyle", "intervalstyle", "standard_conforming_strings",
+		"statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout":
 	default:
 		return newError(codeFeatureNotSupported, "parameter %q is not supported", name)
 	}
@@ -994,7 +1036,14 @@ func (s *session) setRunning(v bool) {
 func (s *session) cancelRunning() {
 	s.execMu.Lock()
 	defer s.execMu.Unlock()
-	if !s.running || s.sid == 0 {
+	if !s.running {
+		return
+	}
+	if s.copying.Load() {
+		s.copyCanceled.Store(true)
+		return
+	}
+	if s.sid == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cancelTimeout)

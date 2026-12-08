@@ -50,6 +50,50 @@ type fakeDB struct {
 	exec     func(sql string) (Result, error)
 	// paramTypes overrides the parameter types reported by Prepare.
 	paramTypes map[string][]Param
+	// appends records the appenders opened by Append; appendHook may
+	// configure them or fail the open.
+	appends    []*fakeAppender
+	appendHook func(a *fakeAppender) error
+}
+
+// fakeAppender records appended rows. reject fails a row, closeErr and
+// fail are returned by Close.
+type fakeAppender struct {
+	table    string
+	cols     []string
+	rows     [][]any
+	reject   func(values []any) error
+	closeErr error
+	fail     int64
+	closed   bool
+}
+
+func (a *fakeAppender) Append(values []any) error {
+	if a.reject != nil {
+		if err := a.reject(values); err != nil {
+			return err
+		}
+	}
+	a.rows = append(a.rows, append([]any(nil), values...))
+	return nil
+}
+
+func (a *fakeAppender) Close() (int64, int64, error) {
+	a.closed = true
+	return int64(len(a.rows)) - a.fail, a.fail, a.closeErr
+}
+
+func (d *fakeDB) Append(ctx context.Context, table string, cols []string) (Appender, error) {
+	a := &fakeAppender{table: table, cols: cols}
+	if d.appendHook != nil {
+		if err := d.appendHook(a); err != nil {
+			return nil, err
+		}
+	}
+	d.mu.Lock()
+	d.appends = append(d.appends, a)
+	d.mu.Unlock()
+	return a, nil
 }
 
 // fakePrepared executes its statement with fakeDB.exec and records the
@@ -153,18 +197,20 @@ func defaultExec(sql string) (Result, error) {
 	case "select user_id from m$sys_users where name = 'sys'":
 		return &fakeResult{kind: "select", cols: []Column{{Name: "USER_ID", Type: api.SqlTypeInt32}},
 			rows: [][]any{{int32(1)}}}, nil
-	case "select name, id from m$sys_tables where user_id = 1 order by name":
-		return &fakeResult{kind: "select", cols: []Column{{Name: "NAME", Type: api.SqlTypeString, Size: 40}, {Name: "ID", Type: api.SqlTypeInt64}},
-			rows: [][]any{{"OTHER", int64(20)}, {"T", int64(21)}, {"_T_META", int64(22)}}}, nil
-	case "select name, type, length, precision, scale from m$sys_columns where table_id = 21 order by id":
+	case "select name, id, type from m$sys_tables where user_id = 1 order by name":
+		return &fakeResult{kind: "select", cols: []Column{{Name: "NAME", Type: api.SqlTypeString, Size: 40}, {Name: "ID", Type: api.SqlTypeInt64},
+			{Name: "TYPE", Type: api.SqlTypeInt32}},
+			rows: [][]any{{"OTHER", int64(20), int32(0)}, {"T", int64(21), int32(6)}, {"_T_META", int64(22), int32(1)}}}, nil
+	case "select name, type, length, precision, scale, flag from m$sys_columns where table_id = 21 order by id":
 		return &fakeResult{kind: "select",
 			cols: []Column{{Name: "NAME", Type: api.SqlTypeString, Size: 40}, {Name: "TYPE", Type: api.SqlTypeInt32},
-				{Name: "LENGTH", Type: api.SqlTypeInt64}, {Name: "PRECISION", Type: api.SqlTypeInt32}, {Name: "SCALE", Type: api.SqlTypeInt32}},
+				{Name: "LENGTH", Type: api.SqlTypeInt64}, {Name: "PRECISION", Type: api.SqlTypeInt32}, {Name: "SCALE", Type: api.SqlTypeInt32},
+				{Name: "FLAG", Type: api.SqlTypeInt64}},
 			rows: [][]any{
-				{"NAME", int32(5), int64(40), int32(40), int32(0)},
-				{"TIME", int32(6), int64(8), int32(0), int32(0)},
-				{"VALUE", int32(20), int64(8), int32(0), int32(0)},
-				{"_RID", int32(12), int64(8), int32(0), int32(0)},
+				{"NAME", int32(5), int64(40), int32(40), int32(0), int64(0x08000000)},
+				{"TIME", int32(6), int64(8), int32(0), int32(0), int64(0x01000000)},
+				{"VALUE", int32(20), int64(8), int32(0), int32(0), int64(0x02000000)},
+				{"_RID", int32(12), int64(8), int32(0), int32(0), int64(0)},
 			}}, nil
 	case "delete from t":
 		return &fakeResult{kind: "delete", affected: 3}, nil
@@ -296,7 +342,7 @@ func TestStartupFailures(t *testing.T) {
 
 func TestStartupOptionsAndTimeZone(t *testing.T) {
 	ts := startTestServer(t, nil)
-	conn, err := ts.connect(t, "postgres://sys:manager@ADDR/SYS?sslmode=disable&timezone=Asia/Seoul&application_name=app1&options=-c%20extra_float_digits%3D3")
+	conn, err := ts.connect(t, "postgres://sys:manager@ADDR/SYS?sslmode=disable&timezone=Asia/Seoul&application_name=app1&statement_timeout=0&options=-c%20extra_float_digits%3D3")
 	require.NoError(t, err)
 	defer conn.Close(context.Background())
 	require.Equal(t, "Asia/Seoul", conn.ParameterStatus("TimeZone"))
@@ -359,10 +405,22 @@ func TestEmptyAndMultiStatement(t *testing.T) {
 	require.Equal(t, codeFeatureNotSupported, pgErrCode(err))
 	require.Empty(t, ts.lastDB().history())
 
+	// scripts of control statements run one by one (asyncpg pool reset)
+	rs, err = execSimple(conn, "SELECT pg_advisory_unlock_all();\nCLOSE ALL;\nUNLISTEN *;\nRESET ALL;")
+	require.NoError(t, err)
+	require.Len(t, rs, 4)
+	require.Equal(t, "pg_advisory_unlock_all", string(rs[0].FieldDescriptions[0].Name))
+	require.Equal(t, "UNLISTEN", rs[2].CommandTag.String())
+	require.Equal(t, "RESET", rs[3].CommandTag.String())
+	_, err = execSimple(conn, "unlisten chan; show foo; reset all")
+	require.Equal(t, codeUndefinedObject, pgErrCode(err))
+	_, err = execSimple(conn, "unlisten chan x")
+	require.Equal(t, codeInternalError, pgErrCode(err))
+
 	// semicolons in literals and comments do not split statements
 	_, err = execSimple(conn, "select ';' /* ; */ from t")
 	require.Equal(t, codeInternalError, pgErrCode(err))
-	require.Equal(t, []string{"select ';' /* ; */ from t"}, ts.lastDB().history())
+	require.Equal(t, []string{"unlisten chan x", "select ';' /* ; */ from t"}, ts.lastDB().history())
 }
 
 func TestEngineError(t *testing.T) {
@@ -478,6 +536,15 @@ func TestControlStatements(t *testing.T) {
 	require.Equal(t, codeFeatureNotSupported, pgErrCode(err))
 	_, err = execSimple(conn, "show no_such_param")
 	require.Equal(t, codeUndefinedObject, pgErrCode(err))
+	for _, sql := range []string{"SET statement_timeout = 0", "set lock_timeout to '0ms'", "SET idle_in_transaction_session_timeout = '0s'", "RESET statement_timeout"} {
+		_, err = execSimple(conn, sql)
+		require.NoError(t, err, sql)
+	}
+	require.Equal(t, "0", one("show statement_timeout"))
+	_, err = execSimple(conn, "SET statement_timeout = '5s'")
+	require.Equal(t, codeFeatureNotSupported, pgErrCode(err))
+	_, err = execSimple(conn, "SET lock_timeout = 'abc'")
+	require.Equal(t, codeFeatureNotSupported, pgErrCode(err))
 	_, err = execSimple(conn, "RESET ALL")
 	require.NoError(t, err)
 	require.Equal(t, "UTC", conn.ParameterStatus("TimeZone"))
@@ -630,4 +697,13 @@ func TestNegotiateProtocolVersion(t *testing.T) {
 	require.NoError(t, err)
 	_, ok = msg.(*pgproto3.AuthenticationCleartextPassword)
 	require.True(t, ok, "%T", msg)
+}
+
+func TestUTF8Names(t *testing.T) {
+	for _, n := range []string{"UTF8", "utf-8", "'utf-8'", "Unicode", " UTF_8 "} {
+		require.True(t, isUTF8Name(n), n)
+	}
+	for _, n := range []string{"LATIN1", "utf16", "", "SQL_ASCII"} {
+		require.False(t, isUTF8Name(n), n)
+	}
 }
