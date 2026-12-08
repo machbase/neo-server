@@ -1,0 +1,636 @@
+package pgwire
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// PostgreSQL version reported to clients (D17). This is fixed per release so
+// that drivers select the same code paths; it does not mean that the listener
+// implements PostgreSQL SQL.
+const (
+	PgServerVersion    = "17.12"
+	PgServerVersionNum = "170012"
+)
+
+const (
+	defaultDateStyle     = "ISO, MDY"
+	defaultIntervalStyle = "postgres"
+	defaultTimeZone      = "UTC"
+	encodingUTF8         = "UTF8"
+)
+
+// sessionParams holds the run-time parameters that a client can change.
+type sessionParams struct {
+	applicationName  string
+	timeZone         string
+	loc              *time.Location
+	extraFloatDigits string
+}
+
+func defaultSessionParams() sessionParams {
+	return sessionParams{timeZone: defaultTimeZone, loc: time.UTC, extraFloatDigits: "1"}
+}
+
+// reportedParams lists the parameters sent with ParameterStatus, using the
+// same spelling as PostgreSQL.
+var reportedParams = []string{
+	"application_name",
+	"client_encoding",
+	"DateStyle",
+	"default_transaction_read_only",
+	"in_hot_standby",
+	"integer_datetimes",
+	"IntervalStyle",
+	"is_superuser",
+	"server_encoding",
+	"server_version",
+	"session_authorization",
+	"standard_conforming_strings",
+	"TimeZone",
+}
+
+// canonicalParamName returns the ParameterStatus spelling of a parameter name.
+func canonicalParamName(name string) string {
+	lname := strings.ToLower(name)
+	for _, p := range reportedParams {
+		if strings.ToLower(p) == lname {
+			return p
+		}
+	}
+	return lname
+}
+
+// isUTF8Name reports whether name is an accepted spelling of UTF-8.
+func isUTF8Name(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	n = strings.ReplaceAll(n, "-", "")
+	n = strings.ReplaceAll(n, "_", "")
+	return n == "utf8" || n == "unicode"
+}
+
+// setParam validates and applies a run-time parameter. It returns the
+// canonical name of the parameter when a ParameterStatus must be reported.
+func (p *sessionParams) setParam(name, value string) (string, error) {
+	switch strings.ToLower(name) {
+	case "client_encoding":
+		if !isUTF8Name(value) {
+			return "", newError(codeFeatureNotSupported,
+				"client_encoding %q is not supported, only UTF8 is supported", value)
+		}
+		return "client_encoding", nil
+	case "application_name":
+		p.applicationName = value
+		return "application_name", nil
+	case "datestyle":
+		for _, part := range strings.Split(value, ",") {
+			switch strings.ToLower(strings.TrimSpace(part)) {
+			case "iso", "mdy", "us", "default":
+			default:
+				return "", newError(codeFeatureNotSupported,
+					"DateStyle %q is not supported, only %q is supported", value, defaultDateStyle)
+			}
+		}
+		return "DateStyle", nil
+	case "timezone":
+		loc, err := loadTimeZone(value)
+		if err != nil {
+			return "", newError(codeInvalidParameterValue,
+				"invalid value for parameter \"TimeZone\": %q", value)
+		}
+		p.timeZone, p.loc = value, loc
+		return "TimeZone", nil
+	case "intervalstyle":
+		if !strings.EqualFold(strings.TrimSpace(value), defaultIntervalStyle) {
+			return "", newError(codeFeatureNotSupported,
+				"IntervalStyle %q is not supported, only %q is supported", value, defaultIntervalStyle)
+		}
+		return "IntervalStyle", nil
+	case "extra_float_digits":
+		n, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil || n < -15 || n > 3 {
+			return "", newError(codeInvalidParameterValue,
+				"invalid value for parameter \"extra_float_digits\": %q", value)
+		}
+		// Floats are always sent in the shortest exact form, which is what
+		// PostgreSQL 12+ produces for any positive extra_float_digits.
+		p.extraFloatDigits = strconv.Itoa(n)
+		return "", nil
+	case "standard_conforming_strings":
+		if !isOn(value) {
+			return "", newError(codeFeatureNotSupported,
+				"standard_conforming_strings must be on")
+		}
+		return "", nil
+	default:
+		return "", newError(codeFeatureNotSupported,
+			"parameter %q is not supported", name)
+	}
+}
+
+func isOn(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "on", "true", "yes", "1":
+		return true
+	}
+	return false
+}
+
+func loadTimeZone(name string) (*time.Location, error) {
+	n := strings.TrimSpace(name)
+	switch strings.ToLower(n) {
+	case "utc", "etc/utc", "gmt", "etc/gmt", "z", "zulu", "universal":
+		return time.UTC, nil
+	case "", "local":
+		return nil, fmt.Errorf("invalid time zone %q", name)
+	}
+	return time.LoadLocation(n)
+}
+
+// paramValue returns the value of a parameter for SHOW and
+// current_setting(). ok is false for unknown parameters.
+func (s *session) paramValue(name string) (string, bool) {
+	switch strings.ToLower(name) {
+	case "server_version":
+		return PgServerVersion, true
+	case "server_version_num":
+		return PgServerVersionNum, true
+	case "server_encoding", "client_encoding":
+		return encodingUTF8, true
+	case "application_name":
+		return s.params.applicationName, true
+	case "datestyle":
+		return defaultDateStyle, true
+	case "intervalstyle":
+		return defaultIntervalStyle, true
+	case "timezone":
+		return s.params.timeZone, true
+	case "integer_datetimes", "standard_conforming_strings":
+		return "on", true
+	case "extra_float_digits":
+		return s.params.extraFloatDigits, true
+	case "transaction_isolation", "transaction isolation level", "default_transaction_isolation":
+		return "read committed", true
+	case "transaction_read_only", "default_transaction_read_only", "in_hot_standby":
+		return "off", true
+	case "is_superuser":
+		if s.dbUser == "SYS" {
+			return "on", true
+		}
+		return "off", true
+	case "session_authorization":
+		return s.user, true
+	}
+	return "", false
+}
+
+// showColumnName returns the column label PostgreSQL uses for SHOW name.
+func showColumnName(name string) string {
+	switch strings.ToLower(name) {
+	case "transaction isolation level":
+		return "transaction_isolation"
+	}
+	return strings.ToLower(name)
+}
+
+// controlKind identifies statements answered by the listener itself.
+type controlKind int
+
+const (
+	ctlNone controlKind = iota
+	ctlBegin
+	ctlCommit
+	ctlRollback
+	ctlSavepoint
+	ctlRelease
+	ctlRollbackTo
+	ctlSet
+	ctlReset
+	ctlShow
+	ctlSelectValue
+	ctlDeallocate
+	ctlDiscardAll
+	ctlDeclare
+	ctlFetch
+	ctlMove
+	ctlClose
+)
+
+// control is a parsed control statement.
+type control struct {
+	kind  controlKind
+	tag   string
+	name  string   // savepoint, parameter or statement name
+	value string   // SET value
+	label string   // column label for single-value SELECT
+	text  string   // value for single-value SELECT
+	num   *int32   // integer value for single-value SELECT, replaces text
+	err   *pgError // set when the statement is recognized but invalid
+
+	// Cursor statements: DECLARE options, the offset of the query after
+	// FOR, and the FETCH/MOVE row count (-1 for ALL).
+	binary bool
+	hold   bool
+	pos    int
+	count  int64
+}
+
+// tokenMatcher helps match token sequences against keyword patterns.
+type tokenMatcher struct {
+	toks []token
+	pos  int
+}
+
+func (m *tokenMatcher) done() bool { return m.pos >= len(m.toks) }
+
+// word consumes the next token if it is one of the given keywords.
+func (m *tokenMatcher) word(words ...string) (string, bool) {
+	if m.done() || m.toks[m.pos].Kind != tokWord {
+		return "", false
+	}
+	for _, w := range words {
+		if m.toks[m.pos].Value == w {
+			m.pos++
+			return w, true
+		}
+	}
+	return "", false
+}
+
+// punct consumes the next token if it is the given punctuation.
+func (m *tokenMatcher) punct(p string) bool {
+	if m.done() || m.toks[m.pos].Kind != tokPunct || m.toks[m.pos].Value != p {
+		return false
+	}
+	m.pos++
+	return true
+}
+
+// name consumes an identifier (unquoted names are lower-cased).
+func (m *tokenMatcher) name() (string, bool) {
+	if m.done() {
+		return "", false
+	}
+	t := m.toks[m.pos]
+	if t.Kind == tokWord || t.Kind == tokIdent {
+		m.pos++
+		return t.Value, true
+	}
+	return "", false
+}
+
+// value consumes a SET value: a list of words, strings or numbers separated by commas.
+func (m *tokenMatcher) value() (string, bool) {
+	var parts []string
+	for {
+		if m.done() {
+			break
+		}
+		t := m.toks[m.pos]
+		switch t.Kind {
+		case tokWord, tokNumber:
+			parts = append(parts, t.Raw)
+		case tokString, tokIdent:
+			parts = append(parts, t.Value)
+		case tokPunct:
+			if t.Value == "-" || t.Value == "+" {
+				if m.pos+1 < len(m.toks) && m.toks[m.pos+1].Kind == tokNumber {
+					parts = append(parts, t.Value+m.toks[m.pos+1].Raw)
+					m.pos += 2
+					goto next
+				}
+			}
+			return "", false
+		}
+		m.pos++
+	next:
+		if !m.punct(",") {
+			break
+		}
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	return strings.Join(parts, ", "), true
+}
+
+// trimSemicolon removes trailing semicolon tokens.
+func trimSemicolon(toks []token) []token {
+	for len(toks) > 0 && toks[len(toks)-1].Kind == tokPunct && toks[len(toks)-1].Value == ";" {
+		toks = toks[:len(toks)-1]
+	}
+	return toks
+}
+
+// parseControl recognizes the control statements that drivers send and that
+// the listener answers without Machbase. Statements are matched exactly after
+// normalizing case, whitespace and comments; anything else returns ctlNone
+// and is executed by Machbase as it is.
+func (s *session) parseControl(toks []token) control {
+	toks = trimSemicolon(toks)
+	if len(toks) == 0 {
+		return control{}
+	}
+	m := &tokenMatcher{toks: toks}
+	first, _ := m.word("begin", "start", "commit", "end", "rollback", "abort",
+		"savepoint", "release", "set", "reset", "show", "select", "deallocate", "discard",
+		"declare", "fetch", "move", "close")
+	switch first {
+	case "begin", "start":
+		tag := "BEGIN"
+		if first == "start" {
+			if _, ok := m.word("transaction"); !ok {
+				return control{}
+			}
+			tag = "START TRANSACTION"
+		} else {
+			m.word("transaction", "work")
+		}
+		if err, ok := parseTxModes(m); !ok {
+			return control{}
+		} else if err != nil {
+			return control{kind: ctlBegin, err: err}
+		}
+		return control{kind: ctlBegin, tag: tag}
+	case "commit", "end":
+		m.word("transaction", "work")
+		if _, ok := m.word("and"); ok {
+			return control{kind: ctlCommit, err: newError(codeFeatureNotSupported, "COMMIT AND CHAIN is not supported")}
+		}
+		if !m.done() {
+			return control{}
+		}
+		return control{kind: ctlCommit, tag: "COMMIT"}
+	case "rollback", "abort":
+		m.word("transaction", "work")
+		if first == "rollback" {
+			if _, ok := m.word("to"); ok {
+				m.word("savepoint")
+				name, ok := m.name()
+				if !ok || !m.done() {
+					return control{}
+				}
+				return control{kind: ctlRollbackTo, tag: "ROLLBACK", name: name}
+			}
+		}
+		if _, ok := m.word("and"); ok {
+			return control{kind: ctlRollback, err: newError(codeFeatureNotSupported, "ROLLBACK AND CHAIN is not supported")}
+		}
+		if !m.done() {
+			return control{}
+		}
+		return control{kind: ctlRollback, tag: "ROLLBACK"}
+	case "savepoint":
+		name, ok := m.name()
+		if !ok || !m.done() {
+			return control{}
+		}
+		return control{kind: ctlSavepoint, tag: "SAVEPOINT", name: name}
+	case "release":
+		m.word("savepoint")
+		name, ok := m.name()
+		if !ok || !m.done() {
+			return control{}
+		}
+		return control{kind: ctlRelease, tag: "RELEASE", name: name}
+	case "set":
+		return parseSet(m)
+	case "reset":
+		if _, ok := m.word("all"); ok && m.done() {
+			return control{kind: ctlReset, tag: "RESET", name: "all"}
+		}
+		name, ok := m.name()
+		if !ok || !m.done() {
+			return control{}
+		}
+		return control{kind: ctlReset, tag: "RESET", name: name}
+	case "show":
+		var words []string
+		for !m.done() {
+			t := m.toks[m.pos]
+			if t.Kind != tokWord && t.Kind != tokIdent {
+				return control{}
+			}
+			words = append(words, t.Value)
+			m.pos++
+		}
+		if len(words) == 0 {
+			return control{}
+		}
+		return control{kind: ctlShow, tag: "SHOW", name: strings.Join(words, " ")}
+	case "deallocate":
+		m.word("prepare")
+		if _, ok := m.word("all"); ok && m.done() {
+			return control{kind: ctlDeallocate, tag: "DEALLOCATE ALL", name: ""}
+		}
+		name, ok := m.name()
+		if !ok || !m.done() {
+			return control{}
+		}
+		return control{kind: ctlDeallocate, tag: "DEALLOCATE", name: name}
+	case "discard":
+		if _, ok := m.word("all"); ok && m.done() {
+			return control{kind: ctlDiscardAll, tag: "DISCARD ALL"}
+		}
+		return control{}
+	case "select":
+		return s.parseSelectValue(m)
+	case "declare":
+		return parseDeclare(m)
+	case "fetch", "move":
+		return parseFetch(m, first)
+	case "close":
+		return parseClose(m)
+	}
+	return control{}
+}
+
+// parseTxModes consumes BEGIN transaction modes. ok is false when the tokens
+// are not a valid mode list; err is set for valid but unsupported modes.
+func parseTxModes(m *tokenMatcher) (*pgError, bool) {
+	var unsupported *pgError
+	for !m.done() {
+		switch {
+		case m.punct(","):
+			continue
+		default:
+		}
+		if _, ok := m.word("isolation"); ok {
+			if _, ok := m.word("level"); !ok {
+				return nil, false
+			}
+			lvl, ok := m.word("read", "repeatable", "serializable")
+			if !ok {
+				return nil, false
+			}
+			switch lvl {
+			case "read":
+				if _, ok := m.word("committed", "uncommitted"); !ok {
+					return nil, false
+				}
+			case "repeatable":
+				if _, ok := m.word("read"); !ok {
+					return nil, false
+				}
+				unsupported = newError(codeFeatureNotSupported, "isolation level REPEATABLE READ is not supported")
+			case "serializable":
+				unsupported = newError(codeFeatureNotSupported, "isolation level SERIALIZABLE is not supported")
+			}
+			continue
+		}
+		if _, ok := m.word("read"); ok {
+			mode, ok := m.word("write", "only")
+			if !ok {
+				return nil, false
+			}
+			if mode == "only" {
+				unsupported = newError(codeFeatureNotSupported, "READ ONLY transactions are not supported")
+			}
+			continue
+		}
+		if _, ok := m.word("not"); ok {
+			if _, ok := m.word("deferrable"); !ok {
+				return nil, false
+			}
+			continue
+		}
+		if _, ok := m.word("deferrable"); ok {
+			unsupported = newError(codeFeatureNotSupported, "DEFERRABLE transactions are not supported")
+			continue
+		}
+		return nil, false
+	}
+	return unsupported, true
+}
+
+func parseSet(m *tokenMatcher) control {
+	scope, _ := m.word("session", "local")
+	var name string
+	if _, ok := m.word("time"); ok {
+		if _, ok := m.word("zone"); !ok {
+			return control{}
+		}
+		name = "timezone"
+	} else if _, ok := m.word("names"); ok {
+		name = "client_encoding"
+	} else if n, ok := m.name(); ok {
+		name = n
+		if !m.punct("=") {
+			if _, ok := m.word("to"); !ok {
+				return control{}
+			}
+		}
+	} else {
+		return control{}
+	}
+	value, ok := m.value()
+	if !ok || !m.done() {
+		return control{}
+	}
+	if scope == "local" {
+		return control{kind: ctlSet, err: newError(codeFeatureNotSupported, "SET LOCAL is not supported")}
+	}
+	if strings.EqualFold(value, "default") {
+		return control{kind: ctlReset, tag: "SET", name: name}
+	}
+	return control{kind: ctlSet, tag: "SET", name: name, value: value}
+}
+
+// parseSelectValue recognizes the single-value SELECT statements used by
+// drivers during initialization, e.g. "select version()".
+func (s *session) parseSelectValue(m *tokenMatcher) control {
+	rest, alias := splitColumnAlias(m.toks[m.pos:])
+	ctl := s.matchSelectValue(rest)
+	if alias != "" && ctl.kind == ctlSelectValue && ctl.err == nil {
+		ctl.label = alias
+	}
+	return ctl
+}
+
+// splitColumnAlias removes a trailing "[AS] alias" from the tokens of a
+// single-value SELECT list and returns the alias, e.g. "current_schema() AS schema".
+func splitColumnAlias(toks []token) ([]token, string) {
+	n := len(toks)
+	if n < 2 {
+		return toks, ""
+	}
+	last := toks[n-1]
+	if last.Kind != tokWord && last.Kind != tokIdent {
+		return toks, ""
+	}
+	prev := toks[n-2]
+	if prev.Kind == tokWord && prev.Value == "as" {
+		if n < 3 {
+			return toks, ""
+		}
+		return toks[:n-2], last.Value
+	}
+	// A bare alias may only follow a closing parenthesis, e.g. "version() v";
+	// otherwise "current_user" alone would be mistaken for an alias.
+	if prev.Kind == tokPunct && prev.Value == ")" {
+		return toks[:n-1], last.Value
+	}
+	return toks, ""
+}
+
+func (s *session) matchSelectValue(rest []token) control {
+	var sb strings.Builder
+	var arg string
+	for i, t := range rest {
+		switch t.Kind {
+		case tokString:
+			if arg != "" || i == 0 {
+				return control{}
+			}
+			arg = t.Value
+			sb.WriteString("$")
+		case tokWord, tokPunct:
+			sb.WriteString(t.Value)
+		default:
+			return control{}
+		}
+	}
+	switch sb.String() {
+	case "version()", "pg_catalog.version()":
+		return control{kind: ctlSelectValue, tag: "SELECT 1", label: "version", text: s.versionString()}
+	case "current_schema()", "current_schema", "pg_catalog.current_schema()":
+		return control{kind: ctlSelectValue, tag: "SELECT 1", label: "current_schema", text: strings.ToLower(s.dbUser)}
+	case "current_database()", "current_catalog", "pg_catalog.current_database()":
+		label := "current_database"
+		if sb.String() == "current_catalog" {
+			label = "current_catalog"
+		}
+		return control{kind: ctlSelectValue, tag: "SELECT 1", label: label, text: s.database}
+	case "pg_backend_pid()", "pg_catalog.pg_backend_pid()":
+		pid := int32(s.pid)
+		return control{kind: ctlSelectValue, tag: "SELECT 1", label: "pg_backend_pid", num: &pid}
+	case "current_user", "session_user", "user":
+		return control{kind: ctlSelectValue, tag: "SELECT 1", label: sb.String(), text: s.user}
+	case "current_setting($)", "pg_catalog.current_setting($)":
+		v, ok := s.paramValue(arg)
+		if !ok {
+			return control{kind: ctlSelectValue, err: newError(codeUndefinedObject,
+				"unrecognized configuration parameter %q", arg)}
+		}
+		return control{kind: ctlSelectValue, tag: "SELECT 1", label: "current_setting", text: v}
+	}
+	return control{}
+}
+
+// selectValue returns the column and value of a single-value SELECT.
+func (c control) selectValue() (Column, any) {
+	if c.num != nil {
+		return Column{Name: c.label, OID: oidInt4}, *c.num
+	}
+	return textColumn(c.label), c.text
+}
+
+func (s *session) versionString() string {
+	ver := s.srv.cfg.ProductVersion
+	if ver == "" {
+		ver = "unknown"
+	}
+	return fmt.Sprintf("PostgreSQL %s (Machbase Neo %s)", PgServerVersion, ver)
+}

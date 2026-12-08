@@ -47,7 +47,7 @@ func TestWindowsSCMIntegration(t *testing.T) {
 
 	t.Run("startup and stop", func(t *testing.T) {
 		dir := t.TempDir()
-		ports := reserveSCMTestPorts(t, 4)
+		ports := reserveSCMTestPorts(t, 5)
 		config := string(DefaultFallbackConfig)
 		for _, listener := range []string{`"unix://${VARS_HTTP_LISTEN_SOCK}",`, `"unix://${VARS_MQTT_LISTEN_SOCK}",`} {
 			require.Contains(t, config, listener)
@@ -69,6 +69,7 @@ func TestWindowsSCMIntegration(t *testing.T) {
 			"--http-port", strconv.Itoa(ports[1]),
 			"--mqtt-port", strconv.Itoa(ports[2]),
 			"--shell-port", strconv.Itoa(ports[3]),
+			"--pg-wire-port", strconv.Itoa(ports[4]),
 			"--machbase-init-option", "1",
 		}
 		service := createSCMTestService(t, args)

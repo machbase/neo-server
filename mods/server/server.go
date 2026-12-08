@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/machbase/neo-client/v2/api"
@@ -36,6 +37,7 @@ import (
 	"github.com/machbase/neo-server/v8/mods/bridge"
 	"github.com/machbase/neo-server/v8/mods/logging"
 	"github.com/machbase/neo-server/v8/mods/model"
+	"github.com/machbase/neo-server/v8/mods/pgwire"
 	"github.com/machbase/neo-server/v8/mods/tql"
 	"github.com/machbase/neo-server/v8/mods/trigger/subscriber"
 	"github.com/machbase/neo-server/v8/mods/trigger/timer"
@@ -55,6 +57,8 @@ type Server struct {
 	httpd     *httpd
 	sshd      *sshd
 	bakd      *backup.Backupd
+	// pgwired is read by the statz collector, which starts before it.
+	pgwired atomic.Pointer[pgwire.Server]
 
 	hasHead    bool // if Server contains head (http, mqtt, ssh) servers
 	hasEngine  bool // if Server contains machbase engine
@@ -117,6 +121,9 @@ func modelUserScopeFromContext(ctx context.Context) (model.UserScope, error) {
 
 func NewServer(conf *Config) (*Server, error) {
 	if err := conf.Http.validateTimeouts(); err != nil {
+		return nil, err
+	}
+	if err := conf.PgWire.validate(); err != nil {
 		return nil, err
 	}
 	if navelCord := os.Getenv(NAVEL_ENV); navelCord != "" {
@@ -330,6 +337,11 @@ func (s *Server) Start() error {
 	// ssh shell server
 	if err := s.startSshServer(); err != nil {
 		return fmt.Errorf("ssh server: %w", err)
+	}
+
+	// PostgreSQL wire protocol listener
+	if err := s.startPgWireServer(); err != nil {
+		return fmt.Errorf("pg wire server: %w", err)
 	}
 
 	sharedPorts := map[string][]string{}
@@ -722,6 +734,14 @@ func (s *Server) preparePorts() error {
 				return fmt.Errorf("SSHD port not available, %s", err.Error())
 			}
 			s.AddServicePort("shell", addr)
+		}
+		// port-check PostgreSQL wire
+		if s.PgWire.enabled() {
+			addr := s.PgWire.address()
+			if err := s.checkListenPort(addr); err != nil {
+				return fmt.Errorf("PG wire port not available, %s", err.Error())
+			}
+			s.AddServicePort("pgwire", addr)
 		}
 	}
 	return nil

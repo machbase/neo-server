@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/machbase/neo-server/v8/mods/pgwire"
 	"github.com/machbase/neo-server/v8/mods/util/metric"
 	"github.com/machbase/neo-server/v8/spi"
 	"github.com/stretchr/testify/require"
@@ -70,6 +71,23 @@ func TestCollectMqttStatz(t *testing.T) {
 		require.Contains(t, names, "mqtt:clients_connected")
 		require.Contains(t, names, "mqtt:inflight_dropped")
 	})
+}
+
+func TestCollectPgWireStatz(t *testing.T) {
+	g := &metric.Gather{}
+	require.NoError(t, collectPgWireStatz(&Server{})(g))
+	require.Empty(t, gatherMeasureNames(g))
+
+	srv, err := pgwire.New(pgwire.Config{Connector: pgwire.MachnetConnector("127.0.0.1", 1)})
+	require.NoError(t, err)
+	s := &Server{}
+	s.pgwired.Store(srv)
+	g = &metric.Gather{}
+	require.NoError(t, collectPgWireStatz(s)(g))
+	names := gatherMeasureNames(g)
+	require.Len(t, names, 9)
+	require.Contains(t, names, "pgwire:sessions_active")
+	require.Contains(t, names, "pgwire:queries")
 }
 
 func TestAddDefaultPoolStatz(t *testing.T) {

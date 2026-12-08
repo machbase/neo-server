@@ -24,11 +24,12 @@ require (
 	github.com/hashicorp/hcl/v2 v2.25.0
 	github.com/hymkor/go-multiline-ny v0.23.1
 	github.com/influxdata/line-protocol/v2 v2.2.1
+	github.com/jackc/pgx/v5 v5.13.0
 	github.com/jchenry/goldmark-pikchr v0.1.0
 	github.com/jedib0t/go-pretty/v6 v6.8.3
 	github.com/jellydator/ttlcache/v3 v3.4.1
 	github.com/lib/pq v1.12.3
-	github.com/machbase/neo-client/v2 v2.0.2
+	github.com/machbase/neo-client/v2 v2.0.3-0.20261208073433-a8c92811696f
 	github.com/magefile/mage v1.17.2
 	github.com/mattn/go-colorable v0.1.16
 	github.com/mattn/go-sqlite3 v1.14.53
@@ -121,6 +122,8 @@ require (
 	github.com/google/go-tpm v0.9.8 // indirect
 	github.com/google/pprof v0.0.0-20251213031049-b05bdaca462f // indirect
 	github.com/google/uuid v1.6.0 // indirect
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/jbenet/go-context v0.0.0-20150711004518-d14ea06fba99 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
 	github.com/kevinburke/ssh_config v1.2.0 // indirect

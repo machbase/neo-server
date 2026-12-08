@@ -42,6 +42,7 @@ var machServerAddress = ""
 
 var mqttServer *mqttd
 var mqttServerAddress = ""
+var pgWireServerAddress = ""
 
 var httpServer *httpd
 var httpServerAddress = ""
@@ -90,12 +91,13 @@ func TestMain(m *testing.M) {
 	os.RemoveAll(dataDir)
 
 	machPort := 15656
-	grpcPort := 15655
+	pgWirePort := 15655
 	httpPort := 15654
 	mqttPort := 15653
 	machServerAddress = fmt.Sprintf("tcp://127.0.0.1:%d", machPort)
 	httpServerAddress = fmt.Sprintf("http://127.0.0.1:%d", httpPort)
 	mqttServerAddress = fmt.Sprintf("127.0.0.1:%d", mqttPort)
+	pgWireServerAddress = fmt.Sprintf("127.0.0.1:%d", pgWirePort)
 
 	var server *Server
 	go func() {
@@ -105,7 +107,7 @@ func TestMain(m *testing.M) {
 			"--file", fileDir,
 			"--pref", prefDir,
 			"--mach-port", strconv.Itoa(machPort),
-			"--grpc-port", strconv.Itoa(grpcPort),
+			"--pg-wire-port", strconv.Itoa(pgWirePort),
 			"--http-port", strconv.Itoa(httpPort),
 			"--mqtt-port", strconv.Itoa(mqttPort),
 			"--shell-port", strconv.Itoa(shellPort),

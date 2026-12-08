@@ -42,6 +42,7 @@ func startServerMetrics(s *Server) {
 	spi.AddInputFunc(collectSysStatz)
 	spi.AddInputFunc(collectDefaultPoolStatz)
 	spi.AddInputFunc(collectMqttStatz(s))
+	spi.AddInputFunc(collectPgWireStatz(s))
 	spi.AddInputFunc(collectTqlCacheStatz)
 	spi.AddOutputFunc(storeStatz)
 	util.AddShutdownHook(func() { stopServerMetrics() })
@@ -540,6 +541,28 @@ func collectMqttStatz(s *Server) func(g *metric.Gather) error {
 		g.Add("mqtt:clients_disconnected", float64(nfo.ClientsDisconnected), metric.GaugeType(metric.UnitShort))
 		g.Add("mqtt:inflight", float64(nfo.Inflight), metric.GaugeType(metric.UnitShort))
 		g.Add("mqtt:inflight_dropped", float64(nfo.InflightDropped), metric.GaugeType(metric.UnitShort))
+		return nil
+	}
+}
+
+// collectPgWireStatz reports the PostgreSQL wire listener counters; nothing
+// is reported while the listener is disabled.
+func collectPgWireStatz(s *Server) func(g *metric.Gather) error {
+	return func(g *metric.Gather) error {
+		srv := s.pgwired.Load()
+		if srv == nil {
+			return nil
+		}
+		st := srv.Stats()
+		g.Add("pgwire:sessions_active", float64(st.ActiveSessions), metric.GaugeType(metric.UnitShort))
+		g.Add("pgwire:sessions", float64(st.Sessions), metric.GaugeType(metric.UnitShort))
+		g.Add("pgwire:auth_failures", float64(st.AuthFailures), metric.GaugeType(metric.UnitShort))
+		g.Add("pgwire:rejected", float64(st.RejectedSessions), metric.GaugeType(metric.UnitShort))
+		g.Add("pgwire:queries", float64(st.Queries), metric.GaugeType(metric.UnitShort))
+		g.Add("pgwire:rows", float64(st.Rows), metric.GaugeType(metric.UnitShort))
+		g.Add("pgwire:errors", float64(st.Errors), metric.GaugeType(metric.UnitShort))
+		g.Add("pgwire:canceled", float64(st.Canceled), metric.GaugeType(metric.UnitShort))
+		g.Add("pgwire:timeouts", float64(st.Timeouts), metric.GaugeType(metric.UnitShort))
 		return nil
 	}
 }

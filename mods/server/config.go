@@ -28,6 +28,7 @@ type Config struct {
 	Grpc           GrpcConfig // deprecated, left for previous version's configuration file compatibility
 	Http           HttpConfig
 	Mqtt           MqttConfig
+	PgWire         PgWireConfig
 	Jwt            JwtConfig
 	NavelCord      *NavelCordConfig
 
@@ -69,6 +70,7 @@ func newConfig(preferredPreset string, headless bool) *Config {
 	conf := Config{}
 	conf.Http.ReadHeaderTimeout = defaultHTTPReadHeaderTimeout
 	conf.Http.IdleTimeout = defaultHTTPIdleTimeout
+	conf.PgWire = defaultPgWireConfig()
 	switch strings.ToLower(preferredPreset) {
 	case "fog":
 		conf.MachbasePreset = PresetFog
