@@ -122,14 +122,17 @@ func TestDockerNpgsql(t *testing.T) {
 		dockertest.WithoutReuse(),
 		dockertest.WithEntrypoint([]string{"sleep", "900"}),
 		dockertest.WithEnv([]string{"DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_NOLOGO=1"}),
-		dockertest.WithMounts([]string{dir + ":/src"}),
+		// Read-only: build output written by the root user of the
+		// container could not be removed by the TempDir cleanup on Linux.
+		dockertest.WithMounts([]string{dir + ":/src:ro"}),
 		withDockerHost(),
 	)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
 	connStr := "Host=" + dockerHostName + ";Port=" + port +
 		";Username=sys;Password=manager;Database=machbase;SSL Mode=Disable;Server Compatibility Mode=NoTypeLoading"
-	res, err := sdk.Exec(ctx, []string{"dotnet", "run", "--project", "/src", "--", connStr})
+	res, err := sdk.Exec(ctx, []string{"sh", "-c",
+		`cp -r /src /build && exec dotnet run --project /build -- "$1"`, "sh", connStr})
 	require.NoError(t, err)
 	if res.ExitCode != 0 {
 		t.Log(res.StdErr)
@@ -184,7 +187,7 @@ func TestDockerGrafana(t *testing.T) {
 	gf := pool.RunT(t, repo,
 		dockertest.WithTag(tag),
 		dockertest.WithoutReuse(),
-		dockertest.WithMounts([]string{dir + ":/etc/grafana/provisioning/datasources"}),
+		dockertest.WithMounts([]string{dir + ":/etc/grafana/provisioning/datasources:ro"}),
 		withDockerHost(),
 	)
 	base := "http://" + gf.GetHostPort("3000/tcp")
