@@ -179,6 +179,17 @@ func (d *fakeDB) history() []string {
 	return append([]string(nil), d.execs...)
 }
 
+var testColumnsCols = []Column{{Name: "NAME", Type: api.SqlTypeString, Size: 40}, {Name: "TYPE", Type: api.SqlTypeInt32},
+	{Name: "LENGTH", Type: api.SqlTypeInt64}, {Name: "PRECISION", Type: api.SqlTypeInt32}, {Name: "SCALE", Type: api.SqlTypeInt32},
+	{Name: "FLAG", Type: api.SqlTypeInt64}}
+
+var testColumnsRows = [][]any{
+	{"NAME", int32(5), int64(40), int32(40), int32(0), int64(0x08000000)},
+	{"TIME", int32(6), int64(8), int32(0), int32(0), int64(0x01000000)},
+	{"VALUE", int32(20), int64(8), int32(0), int32(0), int64(0x02000000)},
+	{"_RID", int32(12), int64(8), int32(0), int32(0), int64(0)},
+}
+
 func defaultExec(sql string) (Result, error) {
 	switch strings.ToLower(sql) {
 	case "begin", "commit", "rollback":
@@ -200,24 +211,22 @@ func defaultExec(sql string) (Result, error) {
 		}, nil
 	case "insert into t values('a', 1)", "insert into t values(?, ?, ?)":
 		return &fakeResult{kind: "insert", affected: 1}, nil
-	case "select user_id from m$sys_users where name = 'sys'":
-		return &fakeResult{kind: "select", cols: []Column{{Name: "USER_ID", Type: api.SqlTypeInt32}},
-			rows: [][]any{{int32(1)}}}, nil
-	case "select name, id, type from m$sys_tables where user_id = 1 order by name":
+	case "select user_id, name from m$sys_users":
+		return &fakeResult{kind: "select", cols: []Column{{Name: "USER_ID", Type: api.SqlTypeInt32}, {Name: "NAME", Type: api.SqlTypeString, Size: 40}},
+			rows: [][]any{{int32(1), "SYS"}, {int32(2), "BOB"}}}, nil
+	case "select name, id, type, user_id from m$sys_tables":
 		return &fakeResult{kind: "select", cols: []Column{{Name: "NAME", Type: api.SqlTypeString, Size: 40}, {Name: "ID", Type: api.SqlTypeInt64},
-			{Name: "TYPE", Type: api.SqlTypeInt32}},
-			rows: [][]any{{"OTHER", int64(20), int32(0)}, {"T", int64(21), int32(6)}, {"_T_META", int64(22), int32(1)}}}, nil
+			{Name: "TYPE", Type: api.SqlTypeInt32}, {Name: "USER_ID", Type: api.SqlTypeInt32}},
+			rows: [][]any{{"T", int64(21), int32(6), int32(1)}, {"OTHER", int64(20), int32(0), int32(1)}, {"_T_META", int64(22), int32(1), int32(1)}}}, nil
 	case "select name, type, length, precision, scale, flag from m$sys_columns where table_id = 21 order by id":
-		return &fakeResult{kind: "select",
-			cols: []Column{{Name: "NAME", Type: api.SqlTypeString, Size: 40}, {Name: "TYPE", Type: api.SqlTypeInt32},
-				{Name: "LENGTH", Type: api.SqlTypeInt64}, {Name: "PRECISION", Type: api.SqlTypeInt32}, {Name: "SCALE", Type: api.SqlTypeInt32},
-				{Name: "FLAG", Type: api.SqlTypeInt64}},
-			rows: [][]any{
-				{"NAME", int32(5), int64(40), int32(40), int32(0), int64(0x08000000)},
-				{"TIME", int32(6), int64(8), int32(0), int32(0), int64(0x01000000)},
-				{"VALUE", int32(20), int64(8), int32(0), int32(0), int64(0x02000000)},
-				{"_RID", int32(12), int64(8), int32(0), int32(0), int64(0)},
-			}}, nil
+		return &fakeResult{kind: "select", cols: testColumnsCols, rows: testColumnsRows}, nil
+	case "select table_id, name, type, length, precision, scale, flag from m$sys_columns order by table_id, id":
+		cols := append([]Column{{Name: "TABLE_ID", Type: api.SqlTypeInt64}}, testColumnsCols...)
+		var rows [][]any
+		for _, r := range testColumnsRows {
+			rows = append(rows, append([]any{int64(21)}, r...))
+		}
+		return &fakeResult{kind: "select", cols: cols, rows: rows}, nil
 	case "delete from t":
 		return &fakeResult{kind: "delete", affected: 3}, nil
 	case "select * from nothing":
@@ -444,7 +453,8 @@ func TestStartupFailures(t *testing.T) {
 		{"bad password", "postgres://sys:wrong@ADDR/machbase?sslmode=disable", codeInvalidPassword},
 		{"unknown database", "postgres://sys:manager@ADDR/other?sslmode=disable", codeInvalidCatalogName},
 		{"non utf8 encoding", "postgres://sys:manager@ADDR/machbase?sslmode=disable&client_encoding=LATIN1", codeFeatureNotSupported},
-		{"unknown parameter", "postgres://sys:manager@ADDR/machbase?sslmode=disable&search_path=public", codeUndefinedObject},
+		{"unknown parameter", "postgres://sys:manager@ADDR/machbase?sslmode=disable&enable_seqscan=off", codeUndefinedObject},
+		{"other search_path", "postgres://sys:manager@ADDR/machbase?sslmode=disable&search_path=bob", codeFeatureNotSupported},
 		{"invalid time zone", "postgres://sys:manager@ADDR/machbase?sslmode=disable&timezone=Nowhere/City", codeInvalidParameterValue},
 		{"bad options", "postgres://sys:manager@ADDR/machbase?sslmode=disable&options=-c%20geqo%3Doff", codeUndefinedObject},
 	}
@@ -657,8 +667,25 @@ func TestControlStatements(t *testing.T) {
 	require.Equal(t, "Asia/Seoul", one("show timezone"))
 	_, err = execSimple(conn, "set client_encoding to 'LATIN1'")
 	require.Equal(t, codeFeatureNotSupported, pgErrCode(err))
+	require.Equal(t, `"$user"`, one("show search_path"))
 	_, err = execSimple(conn, "set search_path to public")
-	require.Equal(t, codeFeatureNotSupported, pgErrCode(err))
+	require.NoError(t, err)
+	require.Equal(t, "public", one("show search_path"))
+	_, err = execSimple(conn, `SET search_path = "SYS","$user"`)
+	require.NoError(t, err)
+	require.Equal(t, `"SYS", "$user"`, one("show search_path"))
+	_, err = execSimple(conn, "set search_path = pg_catalog, sys")
+	require.NoError(t, err)
+	require.Equal(t, "pg_catalog, sys", one("show search_path"))
+	for _, v := range []string{"bob", "pg_catalog", "pg_catalog, bob, sys"} {
+		_, err = execSimple(conn, "set search_path to "+v)
+		require.Equal(t, codeFeatureNotSupported, pgErrCode(err), v)
+	}
+	require.Equal(t, "pg_catalog, sys", one("show search_path"))
+	_, err = execSimple(conn, "reset search_path")
+	require.NoError(t, err)
+	require.Equal(t, `"$user"`, one("show search_path"))
+	require.Equal(t, "sys", one("select current_schema()"))
 	_, err = execSimple(conn, "show no_such_param")
 	require.Equal(t, codeUndefinedObject, pgErrCode(err))
 	for _, sql := range []string{"SET statement_timeout = 0", "set lock_timeout to '0ms'", "SET idle_in_transaction_session_timeout = '0s'", "RESET statement_timeout"} {

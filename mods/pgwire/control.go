@@ -20,6 +20,7 @@ const (
 	defaultIntervalStyle = "postgres"
 	defaultTimeZone      = "UTC"
 	encodingUTF8         = "UTF8"
+	defaultSearchPath    = `"$user"`
 )
 
 // sessionParams holds the run-time parameters that a client can change.
@@ -29,6 +30,7 @@ type sessionParams struct {
 	loc              *time.Location
 	extraFloatDigits string
 	statementTimeout time.Duration
+	searchPath       string // empty means defaultSearchPath
 }
 
 func defaultSessionParams() sessionParams {
@@ -248,6 +250,11 @@ func (s *session) paramValue(name string) (string, bool) {
 		return s.params.extraFloatDigits, true
 	case "statement_timeout":
 		return formatPgDuration(s.params.statementTimeout), true
+	case "search_path":
+		if s.params.searchPath == "" {
+			return defaultSearchPath, true
+		}
+		return s.params.searchPath, true
 	case "lock_timeout", "idle_in_transaction_session_timeout":
 		return "0", true
 	case "transaction_isolation", "transaction isolation level", "default_transaction_isolation":
@@ -302,12 +309,13 @@ const (
 type control struct {
 	kind  controlKind
 	tag   string
-	name  string   // savepoint, parameter or statement name
-	value string   // SET value
-	label string   // column label for single-value SELECT
-	text  string   // value for single-value SELECT
-	num   *int32   // integer value for single-value SELECT, replaces text
-	err   *pgError // set when the statement is recognized but invalid
+	name  string    // savepoint, parameter or statement name
+	value string    // SET value
+	label string    // column label for single-value SELECT
+	text  string    // value for single-value SELECT
+	num   *int32    // integer value for single-value SELECT, replaces text
+	more  []control // further items of a multi-value SELECT, e.g. "current_schema(), session_user"
+	err   *pgError  // set when the statement is recognized but invalid
 
 	// Cursor statements: DECLARE options, the offset of the query after
 	// FOR, and the FETCH/MOVE row count (-1 for ALL).
@@ -629,15 +637,36 @@ func parseSet(m *tokenMatcher) control {
 	return control{kind: ctlSet, tag: "SET", name: name, value: value}
 }
 
-// parseSelectValue recognizes the single-value SELECT statements used by
-// drivers during initialization, e.g. "select version()".
+// parseSelectValue recognizes the value SELECT statements used by drivers
+// during initialization, e.g. "select version()" or DBeaver's
+// "SELECT current_schema(),session_user". Every item of the select list must
+// be a recognized value.
 func (s *session) parseSelectValue(m *tokenMatcher) control {
-	rest, alias := splitColumnAlias(m.toks[m.pos:])
-	ctl := s.matchSelectValue(rest)
-	if alias != "" && ctl.kind == ctlSelectValue && ctl.err == nil {
-		ctl.label = alias
+	parts := splitTopLevel(m.toks[m.pos:], func(t token) bool { return t.Kind == tokPunct && t.Value == "," })
+	var ret control
+	var failed *control
+	for i, part := range parts {
+		rest, alias := splitColumnAlias(part)
+		ctl := s.matchSelectValue(rest)
+		if ctl.kind != ctlSelectValue {
+			return control{}
+		}
+		if ctl.err != nil && failed == nil {
+			failed = &ctl
+		}
+		if alias != "" {
+			ctl.label = alias
+		}
+		if i == 0 {
+			ret = ctl
+		} else {
+			ret.more = append(ret.more, ctl)
+		}
 	}
-	return ctl
+	if failed != nil {
+		return *failed
+	}
+	return ret
 }
 
 // splitColumnAlias removes a trailing "[AS] alias" from the tokens of a
@@ -713,12 +742,18 @@ func (s *session) matchSelectValue(rest []token) control {
 	return control{}
 }
 
-// selectValue returns the column and value of a single-value SELECT.
-func (c control) selectValue() (Column, any) {
-	if c.num != nil {
-		return Column{Name: c.label, OID: oidInt4}, *c.num
+// selectValue returns the columns and values of a value SELECT.
+func (c control) selectValue() ([]Column, []any) {
+	cols := make([]Column, 0, 1+len(c.more))
+	vals := make([]any, 0, 1+len(c.more))
+	for _, it := range append([]control{c}, c.more...) {
+		if it.num != nil {
+			cols, vals = append(cols, Column{Name: it.label, OID: oidInt4}), append(vals, *it.num)
+			continue
+		}
+		cols, vals = append(cols, textColumn(it.label)), append(vals, it.text)
 	}
-	return textColumn(c.label), c.text
+	return cols, vals
 }
 
 func (s *session) versionString() string {

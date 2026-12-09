@@ -100,7 +100,7 @@ func TestMachnetMetadata(t *testing.T) {
 		require.Equal(t, []string{"TABLE_CAT"}, r.fields)
 		require.Equal(t, []string{"machbase"}, r.col("TABLE_CAT"))
 		r = jdbc(t, "jdbc_schemas")
-		require.Equal(t, []string{"public"}, r.col("TABLE_SCHEM"))
+		require.Equal(t, []string{"information_schema", "pg_catalog", "sys"}, r.col("TABLE_SCHEM"))
 	})
 
 	t.Run("jdbc tables", func(t *testing.T) {
@@ -151,14 +151,14 @@ func TestMachnetMetadata(t *testing.T) {
 		require.Contains(t, names, "pgmeta_log")
 		require.Contains(t, names, "pgmeta_tag")
 		r = psql(t, "psql_dt_pattern", "meta_t", "pgmeta_t")
-		require.Equal(t, [][]string{{"public", "pgmeta_tag", "table", "sys"}}, r.rows)
+		require.Equal(t, [][]string{{"sys", "pgmeta_tag", "table", "sys"}}, r.rows)
 	})
 
 	t.Run("psql describe", func(t *testing.T) {
 		r := psql(t, "psql_d_lookup", "meta_tag", "pgmeta_tag")
 		require.Len(t, r.rows, 1)
 		oid := r.rows[0][0]
-		require.Equal(t, []string{"public", "pgmeta_tag"}, r.rows[0][1:])
+		require.Equal(t, []string{"sys", "pgmeta_tag"}, r.rows[0][1:])
 
 		r = psql(t, "psql_d_table", "%OID%", oid)
 		require.Len(t, r.rows, 1)
@@ -178,7 +178,7 @@ func TestMachnetMetadata(t *testing.T) {
 
 	t.Run("psql schemas databases roles", func(t *testing.T) {
 		r := psql(t, "psql_dn")
-		require.Equal(t, [][]string{{"public", "sys"}}, r.rows)
+		require.Equal(t, [][]string{{"sys", "sys"}}, r.rows)
 		r = psql(t, "psql_l")
 		require.Equal(t, []string{"machbase"}, r.col("Name"))
 		require.Equal(t, []string{"UTF8"}, r.col("Encoding"))

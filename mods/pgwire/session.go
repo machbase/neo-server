@@ -57,6 +57,8 @@ type session struct {
 	database string
 	params   sessionParams
 	db       DBConn
+	// startupSearchPath is the search_path of the startup packet, if any.
+	startupSearchPath *string
 
 	pid    uint32
 	secret []byte
@@ -301,6 +303,12 @@ func (s *session) startup() (bool, error) {
 	if s.user == "" {
 		return false, s.fatal(newFatal(codeInvalidAuthorization, "no PostgreSQL user name specified in startup packet"))
 	}
+	if s.startupSearchPath != nil {
+		s.dbUser = strings.ToUpper(s.user)
+		if perr := s.setSearchPath(*s.startupSearchPath); perr != nil {
+			return false, s.fatal(&pgError{Severity: severityFatal, Code: perr.Code, Message: perr.Message, Hint: perr.Hint, Fatal: true})
+		}
+	}
 	if !s.srv.databaseAllowed(s.database, s.user) {
 		return false, s.fatal(newFatal(codeInvalidCatalogName, "database %q does not exist", s.database))
 	}
@@ -441,6 +449,10 @@ func (s *session) applyStartupParam(key, value string) *pgError {
 		return nil
 	case "database":
 		s.database = value
+		return nil
+	case "search_path":
+		// Validated against the user name after all parameters are read.
+		s.startupSearchPath = &value
 		return nil
 	case "replication":
 		return newFatal(codeFeatureNotSupported, "replication connections are not supported")
@@ -866,6 +878,12 @@ func (s *session) execControl(ctl control, sql string) (Result, string, *pgError
 		s.savepoints = s.savepoints[:i+1]
 		s.tx = txActive
 	case ctlSet:
+		if strings.EqualFold(ctl.name, "search_path") {
+			if perr := s.setSearchPath(ctl.value); perr != nil {
+				return nil, "", perr
+			}
+			break
+		}
 		name, err := s.params.setParam(ctl.name, ctl.value)
 		if err != nil {
 			return nil, "", toPgError(err)
@@ -885,8 +903,8 @@ func (s *session) execControl(ctl control, sql string) (Result, string, *pgError
 		}
 		return newStaticResult([]Column{textColumn(showColumnName(ctl.name))}, []any{v}), ctl.tag, nil
 	case ctlSelectValue:
-		col, v := ctl.selectValue()
-		return newStaticResult([]Column{col}, []any{v}), ctl.tag, nil
+		cols, vals := ctl.selectValue()
+		return newStaticResult(cols, vals), ctl.tag, nil
 	case ctlDeallocate:
 		if ctl.name == "" {
 			s.closeStatements(false)
@@ -976,6 +994,9 @@ func (s *session) resetParam(name string) *pgError {
 		s.params.extraFloatDigits = "1"
 	case "statement_timeout":
 		s.params.statementTimeout = 0
+	case "search_path":
+		s.params.searchPath = ""
+		return nil
 	case "client_encoding", "datestyle", "intervalstyle", "standard_conforming_strings",
 		"lock_timeout", "idle_in_transaction_session_timeout":
 	default:

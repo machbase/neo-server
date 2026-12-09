@@ -63,14 +63,23 @@ TLS uses the server certificate of machbase-neo. Only protocol 3.0 is supported.
 - `server_version` reports `17.12` so that version-checking drivers work.
   `select version()` returns `PostgreSQL 17.12 (Machbase Neo <version>)`.
 - Single-value session queries are answered by the listener without reaching
-  the engine: `version()`, `current_schema()` (the user name),
+  the engine: `version()`, `current_schema()` (the current schema, see
+  below),
   `current_database()` / `current_catalog`, `current_user` / `session_user` /
   `user`, `current_setting('name')`, and `pg_backend_pid()` (an `integer`, the
   process id sent in BackendKeyData). A trailing column alias
   (`SELECT CURRENT_SCHEMA() AS schema`, or `version() v`) is honored as the
-  result column name. Only these exact PostgreSQL forms are intercepted;
-  Machbase native functions such as `CURRENT_USER()` (returns `SYS`) and
-  `DATABASE()` are passed to the engine unchanged, also inside larger queries.
+  result column name. Several of these items may be combined in one select
+  list (`SELECT current_schema(), session_user`). Only these exact PostgreSQL
+  forms are intercepted; Machbase native functions such as `CURRENT_USER()`
+  (returns `SYS`) and `DATABASE()` are passed to the engine unchanged, also
+  inside larger queries.
+- `search_path` is supported (startup parameter, `SET`, `RESET`, `SHOW`).
+  The default is `"$user"`. Machbase resolves unqualified names in the login
+  user's schema only, so the first schema other than `pg_catalog` must be
+  `"$user"`, the login user name (case-insensitive, quoted or not), or
+  `public` (an alias of the login user's schema); additional entries after it
+  are accepted and ignored. Other values fail with `0A000`.
 - `statement_timeout` is supported (startup parameter, `SET`, `RESET`,
   `SHOW`). A bare number is milliseconds; units `us`, `ms`, `s`, `min`, `h`,
   `d` are accepted. A statement (including COPY) running longer is canceled
@@ -237,15 +246,36 @@ df.to_sql("example", engine, if_exists="append", index=False, method=pg_copy)
 The listener answers the catalog queries issued by drivers during bootstrap and
 by SQLAlchemy reflection (`has_table`, `get_table_names`, `get_columns`,
 `get_pk_constraint`, indexes, ...) from Machbase metadata (`M$SYS_TABLES`,
-`M$SYS_COLUMNS`). Tables appear in schema `public`.
+`M$SYS_COLUMNS`, `M$SYS_USERS`).
+
+Schemas: each Machbase user (table owner) is a schema named after the user in
+lower case (`sys`, `bob`, ...), next to `pg_catalog` and
+`information_schema`. A user sees its own tables and the tables of other
+owners it may read (the listing is produced with the login user's own
+connection, so engine privileges apply). There is no separate `public`
+schema; `public` is accepted as an alias of the login user's schema in
+metadata filters and `search_path`.
+
+Virtual `pg_catalog`: single `SELECT` statements over `pg_namespace`,
+`pg_class`, `pg_attribute`, `pg_type`, `pg_database`, `pg_settings`,
+`pg_description`, `pg_attrdef`, and `pg_depend` are evaluated by a small
+in-listener engine: `alias.*` and column select items, `JOIN` / `LEFT [OUTER]
+JOIN ... ON`, `WHERE` with `AND` / `OR` / `NOT`, comparisons, `IS [NOT] NULL`,
+`LIKE`, `IN (...)`, `::regclass` / `::regproc` casts, `$n` parameters,
+`ORDER BY`, and `LIMIT`. Tables are `pg_class` rows with `relkind = 'r'`
+whose OID is the Machbase table id; columns come from `M$SYS_COLUMNS` (one
+query for all tables when several are needed). `pg_type` holds the base types
+the listener uses and their array types. `pg_description`, `pg_attrdef`, and
+`pg_depend` are empty: comments, defaults, and dependencies are not reported.
+Internal catalog types (`aclitem[]`, `xid`, `regproc`, `pg_node_tree`,
+`anyarray`) are returned as `text`.
 
 Any other `SELECT` / `WITH` statement that reads a PostgreSQL system catalog
 (`pg_catalog.*`, `information_schema.*`, or a well-known unqualified name such
-as `pg_type`, `pg_class`, `pg_namespace` right after `FROM` / `JOIN`, also in
+as `pg_proc`, `pg_index`, `pg_enum` right after `FROM` / `JOIN`, also in
 subqueries) returns an empty result instead of a syntax error. The column names
 follow the select list and all columns are `text`. This lets GUI database
-tools connect and get past their type, extension, and role lookups, but their
-schema browser shows no tables: `pg_catalog` is not emulated.
+tools get past their extension, role, index, and constraint lookups.
 
 `information_schema.tables` and `information_schema.columns` are answered
 from Machbase metadata for single-table queries (`SELECT` list of columns or
@@ -264,11 +294,19 @@ Machbase metadata (verified with pgJDBC 42.7.8 and psql 14):
 - psql: `\dt [pattern]`, `\d name`, `\d+ name`, `\dn`, `\l`, and `\du`. The
   table type is shown as `Machbase log table`, `Machbase tag table`, ...
 
-DBeaver: the PostgreSQL connection type browses the catalogs with queries that
-need a full `pg_class` / `pg_attribute` emulation and is not supported. Use a
-"Generic" JDBC connection with the pgJDBC driver
-(`jdbc:postgresql://host:5655/machbase`); it browses tables and columns
-through `DatabaseMetaData`.
+DBeaver (26.3.0, PostgreSQL connection type with pgJDBC 42.7): the connect
+flow (settings, database, namespaces, type cache, SQL editor `search_path`)
+and the navigator queries for schemas, tables, and columns are answered by the
+virtual `pg_catalog`; data view (`SELECT * FROM sys.t`) and SQL editor
+statements run on the engine. Indexes, constraints, comments, and column
+defaults are shown empty. The queries were verified by replaying them with
+pgJDBC and by DBeaver's connect flow; tree browsing in the GUI was not
+checked manually. A "Generic" JDBC connection with the pgJDBC driver
+(`jdbc:postgresql://host:5655/machbase`) also works through
+`DatabaseMetaData`.
+
+SQLAlchemy reflection lists the login user's tables only; `schema=` other
+than the login user's schema is not supported.
 
 asyncpg: the type lookup that asyncpg issues for the unspecified parameter
 type of Machbase `VARCHAR` / `JSON` parameters is answered (the type is a
@@ -388,8 +426,11 @@ Server memory stays flat while streaming results.
 
 - No SCRAM authentication, protocol 3.2, or `SCROLL` cursors.
 - `psql` meta-commands other than those in [Catalog support](#catalog-support)
-  are not supported. GUI tools that read `pg_catalog` tables directly (DBeaver
-  PostgreSQL connection, pgAdmin) show no tables.
+  are not supported. Only the `pg_catalog` relations and query forms listed in
+  [Catalog support](#catalog-support) are emulated; other GUI tools (pgAdmin,
+  DataGrip) are not verified.
+- `search_path` cannot select another owner's schema; qualify such tables
+  (`bob.t`).
 - A simple query with several non-control statements is rejected.
 - `to_sql` creates TRANSACTION tables only, and only with the column types
   listed in [Client examples](#client-examples).
