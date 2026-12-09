@@ -1,0 +1,398 @@
+# PostgreSQL Wire Protocol Listener
+
+machbase-neo can accept connections from PostgreSQL client drivers (Go pgx / lib/pq,
+JDBC, Python psycopg 3, SQLAlchemy + pandas, ...). The listener is implemented in
+this package (`mods/pgwire`) and maps every PostgreSQL session 1:1 to a Machbase (machnet)
+connection.
+
+> **Principle: the SQL dialect is Machbase SQL.**
+> The goal is to reuse existing PostgreSQL drivers, not to emulate PostgreSQL SQL.
+> Statements are forwarded to Machbase as written. PostgreSQL-only syntax
+> (`RETURNING`, `ON CONFLICT`, `::type` casts in user queries, `SERIAL`, ...) is
+> not translated. Only the small set of driver bootstrap / reflection queries
+> that drivers issue on their own is answered by the listener.
+
+Machbase `APPEND` is available through `COPY ... FROM STDIN` (see [COPY](#copy-bulk-load-and-export))
+and through neo-client / native APIs.
+
+## Configuration
+
+| Flag | Default | Description |
+|---|---|---|
+| `--pg-wire-port` | `5655` | TCP port; `-1` disables the listener |
+| `--pg-wire-listen-host` | `--host` (`127.0.0.1`) | Listen address |
+| `--pg-wire-listen-port` | `--pg-wire-port` | Listen port (overrides `--pg-wire-port`) |
+| `--pg-wire-max-conns` | `100` | Max concurrent sessions (`53300` when exceeded) |
+| `--pg-wire-idle-timeout` | `0` | Ends sessions idle outside a transaction (`57P05`); `0` disables |
+| `--pg-wire-idle-in-tx-timeout` | `0` | Ends sessions idle inside a transaction (`25P03`); `0` disables |
+| `--pg-wire-write-timeout` | `5m` | Ends a session whose client stops reading results for this long; `0` disables |
+
+HCL (`PgWire` block) lists the addresses in `Listeners`, like the `Shell`,
+`Http`, and `Mqtt` blocks. The flags above build the default entry:
+
+```hcl
+PgWire = {
+    Listeners = [
+        "tcp://${VARS_PG_WIRE_LISTEN_HOST}:${VARS_PG_WIRE_LISTEN_PORT}",
+        "unix:///tmp/.s.PGSQL.5655",   // optional; psql -h /tmp -p 5655
+    ]
+}
+```
+
+`tcp://host:port` and `unix:///path` are accepted. A `tcp` entry with port
+`-1` is skipped, and an empty list disables the listener. Unix socket clients
+are treated as local (cleartext passwords allowed without TLS). PostgreSQL
+clients look for the socket file `.s.PGSQL.<port>` in the given directory.
+
+The `PgWire` block additionally accepts:
+
+- `AllowInsecureRemote` (bool): allow cleartext passwords from non-loopback
+  clients without TLS. By default remote clients must use TLS (`sslmode=require`).
+- `Databases` (list): database names accepted in addition to the user name
+  (default `machbase`, `machbasedb`).
+
+TLS uses the server certificate of machbase-neo. Only protocol 3.0 is supported.
+
+## Authentication and session parameters
+
+- `user` / `password` are verified by logging in to Machbase with the same
+  credentials (cleartext password auth, protected by TLS for remote clients).
+- Accepted `database` values: empty, the user name, or a `Databases` entry
+  (`machbase`, `machbasedb` by default). Others fail with `3D000`.
+- Only UTF-8 is supported. Requesting another `client_encoding` is rejected.
+- `server_version` reports `17.12` so that version-checking drivers work.
+  `select version()` returns `PostgreSQL 17.12 (Machbase Neo <version>)`.
+- Single-value session queries are answered by the listener without reaching
+  the engine: `version()`, `current_schema()` (the user name),
+  `current_database()` / `current_catalog`, `current_user` / `session_user` /
+  `user`, `current_setting('name')`, and `pg_backend_pid()` (an `integer`, the
+  process id sent in BackendKeyData). A trailing column alias
+  (`SELECT CURRENT_SCHEMA() AS schema`, or `version() v`) is honored as the
+  result column name. Only these exact PostgreSQL forms are intercepted;
+  Machbase native functions such as `CURRENT_USER()` (returns `SYS`) and
+  `DATABASE()` are passed to the engine unchanged, also inside larger queries.
+- `statement_timeout` is supported (startup parameter, `SET`, `RESET`,
+  `SHOW`). A bare number is milliseconds; units `us`, `ms`, `s`, `min`, `h`,
+  `d` are accepted. A statement (including COPY) running longer is canceled
+  with `57014` "canceling statement due to statement timeout"; the session
+  stays usable.
+- `lock_timeout` and `idle_in_transaction_session_timeout` accept only zero
+  (`0`, `0ms`, `0s`, ...); nonzero values fail with `0A000`. Use
+  `--pg-wire-idle-in-tx-timeout` for the server-wide idle-in-transaction limit.
+- A simple query with several statements is rejected with `0A000`, unless
+  every statement is a session control statement handled by the listener
+  (`SET`, `RESET`, `SHOW`, `BEGIN`/`COMMIT`, `CLOSE ALL`, `UNLISTEN`,
+  `SELECT pg_advisory_unlock_all()`, ...). Such scripts, like the asyncpg pool
+  connection reset, run statement by statement.
+
+## Placeholders
+
+| Form | Support |
+|---|---|
+| `$1`, `$2`, ... | Supported (native PG form, used by pgx, JDBC, psycopg server-side binding) |
+| `?` | Supported (Machbase form); `$n` and `?` cannot be mixed in one statement |
+| `:name` | Rejected; named binding is done client-side by drivers |
+
+`?` inside string literals, quoted identifiers, and comments is left untouched.
+
+## Transactions
+
+`BEGIN` / `COMMIT` / `ROLLBACK` are forwarded to the Machbase engine, so the
+result follows Machbase transaction semantics: transactions are effective for
+TRANSACTION tables (`CREATE TABLE`); writes to LOG tables inside a transaction
+block fail with "LOG writes require auto-commit" (2387), and writes to TAG /
+LOOKUP / VOLATILE tables fail with 2388. The listener tracks the
+PostgreSQL transaction status (idle / in transaction / failed): after an error
+further statements fail with `25P02`, and `COMMIT` of a failed transaction
+rolls back. `SAVEPOINT` / `RELEASE` are accepted;
+`ROLLBACK TO SAVEPOINT` fails with `0A000` once a statement that may modify
+data ran after the savepoint. Cursors without `HOLD` are closed at transaction
+end.
+
+In autocommit mode every `INSERT` into a TRANSACTION table commits on its own,
+which limits row-by-row loading to about 1.6k rows/s; wrap batches in
+`BEGIN ... COMMIT` (about 24k rows/s) or use `COPY`. For LOG tables use
+autocommit mode (`isolation_level="AUTOCOMMIT"` in SQLAlchemy,
+`autocommit=True` in psycopg, `setAutoCommit(true)` in JDBC).
+
+DDL (`CREATE` / `DROP` / `ALTER`) inside a transaction block is run outside
+the transaction (the listener ends the engine transaction, runs the DDL, and
+starts a new one) and a NOTICE `01000` reports it; DDL is never rolled back.
+
+## Cursors and streaming
+
+- Extended protocol portals with `Execute(maxRows)` (JDBC `setFetchSize`,
+  pgx) stream rows.
+- `DECLARE ... CURSOR [WITH HOLD] FOR ...`, `FETCH`, `MOVE`, `CLOSE` are supported
+  (forward-only, no `SCROLL`). This is used by psycopg named cursors and
+  SQLAlchemy `stream_results=True`.
+- Limits per session: 900 named prepared statements, 100 open portals/cursors
+  (`53400` when exceeded).
+
+## Client examples
+
+Go (pgx):
+
+```go
+conn, _ := pgx.Connect(ctx, "postgres://sys:manager@127.0.0.1:5655/machbase?sslmode=disable")
+rows, _ := conn.Query(ctx, "select name, time, value from example where name = $1 limit 10", "tag1")
+```
+
+JDBC:
+
+```java
+Connection c = DriverManager.getConnection(
+    "jdbc:postgresql://127.0.0.1:5655/machbase?sslmode=disable", "sys", "manager");
+```
+
+Python (psycopg 3):
+
+```python
+import psycopg
+with psycopg.connect("host=127.0.0.1 port=5655 user=sys password=manager dbname=machbase",
+                     autocommit=True) as conn:
+    rows = conn.execute("select name, value from example limit 10").fetchall()
+```
+
+pandas / SQLAlchemy 2:
+
+```python
+import pandas as pd
+from sqlalchemy import create_engine
+engine = create_engine(
+    "postgresql+psycopg://sys:manager@127.0.0.1:5655/machbase",
+    isolation_level="AUTOCOMMIT",
+    use_native_hstore=False,
+)
+df = pd.read_sql("select name, time, value from example where name = 'tag1'", engine)
+df = pd.read_sql_table("example", engine)            # reflection is supported
+for chunk in pd.read_sql("select * from example",
+                         engine.connect().execution_options(stream_results=True),
+                         chunksize=50_000):
+    ...
+df.to_sql("example", engine, if_exists="append", index=False)
+```
+
+`to_sql` can also create the table (`if_exists="fail"` / `"replace"`). The
+`CREATE TABLE` it emits creates a Machbase TRANSACTION table; the listener
+rewrites the PostgreSQL column types: `BIGINT` → `LONG`, `SMALLINT` → `SHORT`,
+`REAL` → `FLOAT`, `DOUBLE PRECISION` / `FLOAT(p>24)` → `DOUBLE`,
+`TIMESTAMP [WITH|WITHOUT TIME ZONE]` → `DATETIME`; `TEXT`, `VARCHAR(n)`,
+`INTEGER` are native. Types without a Machbase equivalent (`BOOLEAN`, `DATE`,
+`TIME`, `BYTEA`, ...) are not rewritten and the engine rejects the DDL, so
+convert such columns before writing. Pass `index=False`: the default index
+column is named `index`, a Machbase reserved word. Create LOG or TAG tables
+with Machbase DDL first and use `if_exists="append"`.
+
+## COPY (bulk load and export)
+
+`COPY ... FROM STDIN` loads rows through the Machbase **Append** API, and
+`COPY ... TO STDOUT` streams a query result. Both work with the simple and the
+extended query protocol (pgx `CopyFrom`/`CopyTo`, psycopg `cursor.copy()`,
+pgJDBC `CopyManager`).
+
+```sql
+COPY example (name, time, value) FROM STDIN                      -- text (default)
+COPY example FROM STDIN WITH (FORMAT csv, HEADER true)
+COPY example FROM STDIN (FORMAT binary)
+COPY example (name, value) FROM STDIN (FORMAT csv, ON_ERROR ignore)
+COPY example TO STDOUT (FORMAT csv, HEADER)
+COPY (select name, value from example where name = 'tag1') TO STDOUT BINARY
+```
+
+- Formats: `text`, `csv`, `binary`. Options: `FORMAT`, `DELIMITER`, `NULL`,
+  `HEADER` (`true`/`false`/`match`), `QUOTE`, `ESCAPE`, `ENCODING 'UTF8'`,
+  `ON_ERROR stop|ignore`; `FREEZE` and `LOG_VERBOSITY` are accepted and
+  ignored. The legacy (pre-9.0) option syntax is accepted too.
+- Not supported (`0A000`): server files and `PROGRAM`, `WHERE`, `FORCE_*`,
+  `DEFAULT`, `OIDS`, other encodings.
+- `COPY FROM` appends on a separate Machbase connection that lasts as long as
+  the COPY, because Machbase closes a connection on a server-side append
+  error. The PG session stays usable after any COPY error.
+- `COPY FROM` is **not transactional** (Append is not), even inside
+  `BEGIN ... COMMIT`: a failed COPY may have stored part of the rows. The error
+  detail reports how many rows were sent.
+- Errors include the position (`COPY t, line 3, column name`). Values that are
+  too long for a `varchar` column are rejected with `22001`; rows the server
+  rejects (e.g. a `NULL` tag name) end the COPY with an error.
+- `ON_ERROR ignore` (text/csv) skips rows with conversion errors and reports
+  them in a NOTICE.
+- Machbase stores an empty string as `NULL`.
+- Maximum row size: 128 MB.
+
+pandas `to_sql` with COPY (about 13x faster than the default `INSERT` path):
+
+```python
+def pg_copy(table, conn, keys, data_iter):
+    with conn.connection.dbapi_connection.cursor() as cur:
+        with cur.copy(f"COPY {table.name} ({', '.join(keys)}) FROM STDIN") as cp:
+            for row in data_iter:
+                cp.write_row(row)
+
+df.to_sql("example", engine, if_exists="append", index=False, method=pg_copy)
+```
+
+## Catalog support
+
+The listener answers the catalog queries issued by drivers during bootstrap and
+by SQLAlchemy reflection (`has_table`, `get_table_names`, `get_columns`,
+`get_pk_constraint`, indexes, ...) from Machbase metadata (`M$SYS_TABLES`,
+`M$SYS_COLUMNS`). Tables appear in schema `public`.
+
+Any other `SELECT` / `WITH` statement that reads a PostgreSQL system catalog
+(`pg_catalog.*`, `information_schema.*`, or a well-known unqualified name such
+as `pg_type`, `pg_class`, `pg_namespace` right after `FROM` / `JOIN`, also in
+subqueries) returns an empty result instead of a syntax error. The column names
+follow the select list and all columns are `text`. This lets GUI database
+tools connect and get past their type, extension, and role lookups, but their
+schema browser shows no tables: `pg_catalog` is not emulated.
+
+`information_schema.tables` and `information_schema.columns` are answered
+from Machbase metadata for single-table queries (`SELECT` list of columns or
+`*`, optional alias, `quote_ident(col)`, `WHERE` with `AND`-combined `=`,
+`<>`, `LIKE`, `IN (...)` on literals or parameters, `LIMIT`). This is what
+the Grafana query builder and many ORMs use to list tables and columns.
+Joins and other forms still return an empty result.
+
+Metadata queries of the following clients are recognized and answered from
+Machbase metadata (verified with pgJDBC 42.7.8 and psql 14):
+
+- JDBC `DatabaseMetaData`: `getCatalogs`, `getSchemas`, `getTables`,
+  `getColumns`, `getPrimaryKeys` (the tag name column of a tag table),
+  `getImportedKeys` / `getExportedKeys` (always empty), `getBestRowIdentifier`,
+  and `getTypeInfo`.
+- psql: `\dt [pattern]`, `\d name`, `\d+ name`, `\dn`, `\l`, and `\du`. The
+  table type is shown as `Machbase log table`, `Machbase tag table`, ...
+
+DBeaver: the PostgreSQL connection type browses the catalogs with queries that
+need a full `pg_class` / `pg_attribute` emulation and is not supported. Use a
+"Generic" JDBC connection with the pgJDBC driver
+(`jdbc:postgresql://host:5655/machbase`); it browses tables and columns
+through `DatabaseMetaData`.
+
+asyncpg: the type lookup that asyncpg issues for the unspecified parameter
+type of Machbase `VARCHAR` / `JSON` parameters is answered (the type is a
+domain over `text`, so pass `str` values), and so is the argument inlining of
+`copy_from_query()`.
+
+## Driver compatibility
+
+| Driver | Status |
+|---|---|
+| pgx v5 (Go) | Verified (simple/extended, text/binary, COPY, cancel) |
+| pgJDBC 42.7 (Java) | Verified (incl. `DatabaseMetaData`, `CopyManager`) |
+| psycopg 3 + SQLAlchemy 2 + pandas | Verified (`read_sql`, `read_sql_table`, `to_sql`) |
+| asyncpg 0.32 | Verified (params, `executemany`, transactions, cursors, COPY, pool) |
+| node-postgres `pg` 8.23 + `pg-copy-streams` | Verified, except multi-statement simple queries |
+| psql 14 | Verified (queries, meta-commands above) |
+| Npgsql 8.0 (.NET) | Verified with `Server Compatibility Mode=NoTypeLoading` (params, types, prepare, batch, transactions, binary COPY import, text COPY export, pool) |
+| Grafana 11.6 PostgreSQL data source | Verified (health check, time series and table queries) |
+
+Npgsql loads the server types at startup with a multi-statement `pg_type`
+query, which the listener rejects. Add `Server Compatibility Mode=NoTypeLoading`
+to the connection string so Npgsql uses its built-in type mapping:
+
+```
+Host=127.0.0.1;Port=5655;Username=sys;Password=manager;Database=machbase;Server Compatibility Mode=NoTypeLoading
+```
+
+Grafana: add a PostgreSQL data source (host `host:5655`, database `machbase`,
+TLS mode `disable` for loopback or a TLS certificate for remote access) and
+write queries in Code mode with Machbase SQL. `$__timeFilter()` and
+`$__timeFrom()` expand to RFC 3339 strings that Machbase does not accept; use
+the nanosecond epoch macros instead:
+
+```sql
+SELECT time, value FROM example
+WHERE name = 'sensor-1' AND $__unixEpochNanoFilter(time)
+ORDER BY time
+```
+
+`$__unixEpochNanoFrom()` / `$__unixEpochNanoTo()` work in `BETWEEN`, and
+`DATE_TRUNC('minute', time, 10)` aggregates into intervals. The visual query
+builder lists tables and columns through `information_schema`.
+
+The Npgsql and Grafana checks run as Docker tests (`TestDockerNpgsql`,
+`TestDockerGrafana`) where Docker is available.
+
+## Observability
+
+- Metrics (`pgwire:*` gauges in server statz): active sessions, sessions,
+  auth failures, rejected connections, queries, rows, errors, canceled
+  statements, timeouts.
+- Logs: session start/end and errors at `DEBUG`, query text at `TRACE`.
+- `CancelRequest` is supported (pgx context cancel, JDBC `Statement.cancel`,
+  psycopg `cancel()`).
+- On shutdown, idle sessions receive `57P01`; running statements are canceled
+  after a 5 second grace period.
+
+## Performance (reference, local)
+
+Measured on one local machine (macOS, Apple silicon) against a real engine,
+server and clients on the same host. Treat the numbers as relative, not as
+guarantees; repeated runs vary by about ±10% (LOG table COPY varies more).
+Table: `(name varchar(40), time datetime, value double)`.
+
+### Query (read)
+
+Fetching all rows of a 1M-row `SELECT` (best of 3). "neo-client (direct)" is
+the baseline without the PostgreSQL protocol layer.
+
+| Client | Time | Rows/s |
+|---|---|---|
+| neo-client (direct, machnet) | 0.62 s | 1.62M |
+| pgx binary format | 0.78 s | 1.28M |
+| pgx text format (simple protocol) | 0.94 s | 1.06M |
+| psycopg 3 binary | 1.00 s | 1.0M |
+| node-postgres (text) | 1.01 s | 990k |
+| pgJDBC `fetchSize=10000` | 1.14 s | 880k |
+| asyncpg `fetch` | 1.16 s | 860k |
+| pgJDBC (all rows) | 1.20 s | 830k |
+| psycopg 3 text | 1.23 s | 810k |
+| psycopg 3 server-side cursor (itersize 10k) | 1.30 s | 770k |
+| pandas `read_sql` (SQLAlchemy + psycopg) | 2.0 s | 490k |
+
+Server memory stays flat while streaming results.
+
+### Loading (write)
+
+100k rows per run. TRANSACTION = `CREATE TABLE`, LOG = `CREATE LOG TABLE`.
+`COPY FROM STDIN` is served by Machbase `APPEND`.
+
+| Method | TRANSACTION table | LOG table |
+|---|---|---|
+| pgx `CopyFrom` (binary COPY) | 273k rows/s | 1.42M rows/s |
+| pgJDBC `CopyManager` (text COPY) | 242k rows/s | 710k rows/s |
+| psycopg 3 `cursor.copy()` | 273k rows/s | 120k–268k rows/s |
+| asyncpg `copy_records_to_table` | 269k rows/s | 229k rows/s |
+| pg-copy-streams (1000 rows per chunk) | 260k rows/s | 136k rows/s |
+| pandas `to_sql(method=pg_copy)` | 249k rows/s | 172k rows/s |
+| pgx `Batch` (INSERT) in `BEGIN` / autocommit | 24k rows/s | 27k rows/s |
+| psycopg 3 `executemany` in `BEGIN` / autocommit | 24k rows/s | 23k rows/s |
+| pgJDBC `executeBatch` in `BEGIN` / autocommit | 23k rows/s | 26k rows/s |
+| asyncpg `executemany` | 25k rows/s | 26k rows/s |
+| pandas `to_sql` default (`executemany`) | 22k rows/s | 25k rows/s (autocommit) |
+| node-postgres INSERT (one round trip per row) | 6.6k rows/s | 6.8k rows/s |
+| pgx `Batch` autocommit, TRANSACTION table | 1.6k rows/s (commit per row) | — |
+
+- `COPY` is 10–50x faster than `INSERT` over the PostgreSQL protocol and is the
+  recommended bulk path. Binary COPY on LOG tables comes closest to the native
+  append API.
+- `INSERT` throughput is bound by one engine execution per row (about 40 µs),
+  regardless of the driver; node-postgres waits for each result before it
+  sends the next query.
+- LOG tables need autocommit for `INSERT`; TRANSACTION tables need
+  `BEGIN ... COMMIT` around batches to avoid a commit per row.
+
+## Limitations
+
+- No SCRAM authentication, protocol 3.2, or `SCROLL` cursors.
+- `psql` meta-commands other than those in [Catalog support](#catalog-support)
+  are not supported. GUI tools that read `pg_catalog` tables directly (DBeaver
+  PostgreSQL connection, pgAdmin) show no tables.
+- A simple query with several non-control statements is rejected.
+- `to_sql` creates TRANSACTION tables only, and only with the column types
+  listed in [Client examples](#client-examples).
+- Machbase `APPEND` is exposed only through `COPY FROM STDIN`.
+- Grafana `$__timeFilter()` / `$__timeFrom()` produce RFC 3339 strings that the
+  engine does not parse; use the `$__unixEpochNano*` macros.

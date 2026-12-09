@@ -6,10 +6,8 @@ define DEF {
     MQTT_SOCK         = flag("--mqtt-sock", "${tempDir()}/machbase-neo-mqtt-${flag("--mqtt-port", 5653)}.sock")
     HTTP_PORT         = flag("--http-port", "5654")
     HTTP_SOCK         = flag("--http-sock", "${tempDir()}/machbase-neo-http-${flag("--http-port", 5654)}.sock")
-    GRPC_PORT         = flag("--grpc-port", "5655")
-    GRPC_SOCK         = flag("--grpc-sock", "${tempDir()}/machbase-neo-grpc-${flag("--grpc-port", 5655)}.sock")
-    GRPC_INSECURE     = flag("--grpc-insecure", false)
     MACH_PORT         = flag("--mach-port", "5656")
+    PG_WIRE_PORT      = flag("--pg-wire-port", "5655") // -1 disables the PostgreSQL wire listener
 }
 
 define VARS {
@@ -22,15 +20,18 @@ define VARS {
     MACH_LISTEN_PORT  = flag("--mach-listen-port", DEF_MACH_PORT)
     SHELL_LISTEN_HOST = flag("--shell-listen-host", DEF_LISTEN_HOST)
     SHELL_LISTEN_PORT = flag("--shell-listen-port", DEF_SHELL_PORT)
-    GRPC_LISTEN_HOST  = flag("--grpc-listen-host", DEF_LISTEN_HOST)
-    GRPC_LISTEN_PORT  = flag("--grpc-listen-port", DEF_GRPC_PORT)
-    GRPC_LISTEN_SOCK  = flag("--grpc-listen-sock", DEF_GRPC_SOCK)
     HTTP_LISTEN_HOST  = flag("--http-listen-host", DEF_LISTEN_HOST)
     HTTP_LISTEN_PORT  = flag("--http-listen-port", DEF_HTTP_PORT)
     HTTP_LISTEN_SOCK  = flag("--http-listen-sock", DEF_HTTP_SOCK)
     MQTT_LISTEN_HOST  = flag("--mqtt-listen-host", DEF_LISTEN_HOST)
     MQTT_LISTEN_PORT  = flag("--mqtt-listen-port", DEF_MQTT_PORT)
     MQTT_LISTEN_SOCK  = flag("--mqtt-listen-sock", DEF_MQTT_SOCK)
+    PG_WIRE_LISTEN_HOST = flag("--pg-wire-listen-host", DEF_LISTEN_HOST)
+    PG_WIRE_LISTEN_PORT = flag("--pg-wire-listen-port", DEF_PG_WIRE_PORT)
+    PG_WIRE_MAX_CONNS   = flag("--pg-wire-max-conns", 100)
+    PG_WIRE_IDLE_TIMEOUT       = flag("--pg-wire-idle-timeout", "0")       // 0 disables
+    PG_WIRE_IDLE_IN_TX_TIMEOUT = flag("--pg-wire-idle-in-tx-timeout", "0") // 0 disables
+    PG_WIRE_WRITE_TIMEOUT      = flag("--pg-wire-write-timeout", "5m")     // 0 disables
     MQTT_MAXMESSAGE   = flag("--mqtt-max-message", 1048576) // 1MB
     MQTT_PERSISTENCE  = flag("--mqtt-persistence", false)
 
@@ -144,6 +145,13 @@ module "machbase.com/neo-server" {
             EnableTls           = VARS_MQTT_ENABLE_TLS
             MaxMessageSizeLimit = VARS_MQTT_MAXMESSAGE
             EnablePersistence   = VARS_MQTT_PERSISTENCE
+        }
+        PgWire = {
+            Listeners           = [ "tcp://${VARS_PG_WIRE_LISTEN_HOST}:${VARS_PG_WIRE_LISTEN_PORT}" ]
+            MaxConns            = VARS_PG_WIRE_MAX_CONNS
+            IdleTimeout         = VARS_PG_WIRE_IDLE_TIMEOUT
+            IdleInTxTimeout     = VARS_PG_WIRE_IDLE_IN_TX_TIMEOUT
+            WriteTimeout        = VARS_PG_WIRE_WRITE_TIMEOUT
         }
         Jwt = {
             AtDuration = flag("--jwt-at-expire", "5m")

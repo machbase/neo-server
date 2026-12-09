@@ -1,0 +1,153 @@
+package pgwire
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/jackc/pgx/v5/pgproto3"
+)
+
+// SQLSTATE codes used by the listener.
+const (
+	codeWarning                 = "01000"
+	codeConnectionFailure       = "08006"
+	codeProtocolViolation       = "08P01"
+	codeFeatureNotSupported     = "0A000"
+	codeInvalidParameterValue   = "22023"
+	codeActiveSQLTransaction    = "25001"
+	codeNoActiveSQLTransaction  = "25P01"
+	codeInFailedSQLTransaction  = "25P02"
+	codeInvalidAuthorization    = "28000"
+	codeInvalidPassword         = "28P01"
+	codeInvalidSavepointSpec    = "3B001"
+	codeInvalidCatalogName      = "3D000"
+	codeSyntaxError             = "42601"
+	codeUndefinedTable          = "42P01"
+	codeUndefinedColumn         = "42703"
+	codeUndefinedObject         = "42704"
+	codeInvalidSQLStatementName = "26000"
+	codeDuplicatePreparedStmt   = "42P05"
+	codeDuplicateCursor         = "42P03"
+	codeInvalidCursorDefinition = "42P11"
+	codeConfigLimitExceeded     = "53400"
+	codeTooManyConnections      = "53300"
+	codeQueryCanceled           = "57014"
+	codeAdminShutdown           = "57P01"
+	codeIdleSessionTimeout      = "57P05"
+	codeIdleInTxTimeout         = "25P03"
+	codeInternalError           = "XX000"
+	codeDataException           = "22000"
+	codeStringDataRightTrunc    = "22001"
+	codeBadCopyFileFormat       = "22P04"
+	codeDuplicateColumn         = "42701"
+	codeProgramLimitExceeded    = "54000"
+
+	severityError   = "ERROR"
+	severityFatal   = "FATAL"
+	severityWarning = "WARNING"
+)
+
+// Machbase error codes that need special handling.
+const (
+	machbaseLoginNoSuchUserCode    = 2080
+	machbaseLoginBadPasswordCode   = 2081
+	machbaseQueryCanceledCode      = 3027
+	machbaseTxUnsupportedTableCode = 2388
+	machbaseSyntaxErrorCode        = 2010
+	machbaseTableNotExistCode      = 2025
+	machbaseColumnNotFoundCode     = 2056
+	machbaseNotSupportedInTxCode   = 2362
+)
+
+// pgError is an error that is reported to the client as an ErrorResponse.
+type pgError struct {
+	Severity string
+	Code     string
+	Message  string
+	Detail   string
+	Hint     string
+	Where    string
+	// Fatal means the session must be terminated after reporting the error.
+	Fatal bool
+}
+
+func (e *pgError) Error() string {
+	return fmt.Sprintf("%s: %s (SQLSTATE %s)", e.Severity, e.Message, e.Code)
+}
+
+func (e *pgError) response() *pgproto3.ErrorResponse {
+	sev := e.Severity
+	if sev == "" {
+		sev = severityError
+	}
+	return &pgproto3.ErrorResponse{
+		Severity:            sev,
+		SeverityUnlocalized: sev,
+		Code:                e.Code,
+		Message:             e.Message,
+		Detail:              e.Detail,
+		Hint:                e.Hint,
+		Where:               e.Where,
+	}
+}
+
+func newError(code, format string, args ...any) *pgError {
+	return &pgError{Severity: severityError, Code: code, Message: fmt.Sprintf(format, args...)}
+}
+
+func newFatal(code, format string, args ...any) *pgError {
+	return &pgError{Severity: severityFatal, Code: code, Message: fmt.Sprintf(format, args...), Fatal: true}
+}
+
+// DBError is an error reported by the Machbase engine or the native client.
+type DBError struct {
+	Code    int
+	Message string
+}
+
+func (e *DBError) Error() string {
+	if e.Code != 0 {
+		return fmt.Sprintf("MACH-ERR %d %s", e.Code, e.Message)
+	}
+	return e.Message
+}
+
+// machbaseSQLState maps Machbase error codes to SQLSTATEs.
+// Codes that cannot be classified reliably are reported as XX000 and the
+// original code is kept in DETAIL.
+var machbaseSQLState = map[int]string{
+	machbaseQueryCanceledCode:      codeQueryCanceled,
+	machbaseTxUnsupportedTableCode: codeFeatureNotSupported,
+	machbaseSyntaxErrorCode:        codeSyntaxError,
+	machbaseTableNotExistCode:      codeUndefinedTable,
+	machbaseColumnNotFoundCode:     codeUndefinedColumn,
+}
+
+// toPgError converts an execution error into a pgError.
+func toPgError(err error) *pgError {
+	if err == nil {
+		return nil
+	}
+	var pe *pgError
+	if errors.As(err, &pe) {
+		return pe
+	}
+	var de *DBError
+	if errors.As(err, &de) {
+		code, ok := machbaseSQLState[de.Code]
+		if !ok {
+			code = codeInternalError
+		}
+		msg := strings.TrimSpace(de.Message)
+		if msg == "" {
+			msg = "Machbase error"
+		}
+		ret := &pgError{Severity: severityError, Code: code, Message: msg}
+		if de.Code != 0 {
+			ret.Detail = fmt.Sprintf("Machbase error code %d", de.Code)
+		}
+		return ret
+	}
+	return newError(codeInternalError, "%s", err.Error())
+}
