@@ -141,7 +141,7 @@ func matchInfoSchema(toks []token) *catalogQuery {
 				for i, it := range items {
 					v := r[it.column]
 					if it.quote && v != nil {
-						v = quoteIdent(v.(string))
+						v = quoteIdent(valueString(v, s.params.loc))
 					}
 					row[i] = v
 				}
@@ -322,25 +322,38 @@ func infoSchemaValue(toks []token) (nameFilter, bool) {
 
 func infoSchemaMatch(s *session, params []any, preds []infoSchemaPred, row metaRow) bool {
 	for _, p := range preds {
-		v, _ := row[p.column].(string)
+		if row[p.column] == nil {
+			return false
+		}
+		v := valueString(row[p.column], s.params.loc)
 		if p.quote {
 			v = quoteIdent(v)
 		}
 		var hit bool
 		switch p.op {
 		case "=", "<>", "in", "not in":
+			hasNull := false
 			for _, f := range p.values {
-				if w, ok := f.value(s, params); ok && w == v {
+				w, ok := f.value(s, params)
+				if !ok {
+					hasNull = true
+				} else if w == v {
 					hit = true
 					break
 				}
 			}
 			if p.op == "<>" || p.op == "not in" {
+				if hasNull && !hit {
+					return false
+				}
 				hit = !hit
 			}
 		case "like", "not like":
 			w, ok := p.values[0].value(s, params)
-			hit = ok && likeMatch(w, v)
+			if !ok {
+				return false
+			}
+			hit = likeMatch(w, v)
 			if p.op == "not like" {
 				hit = !hit
 			}

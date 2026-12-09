@@ -2,8 +2,11 @@ package pgwire
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -315,6 +318,120 @@ func TestStartupAndParameters(t *testing.T) {
 	require.Equal(t, "UTC", conn.ParameterStatus("TimeZone"))
 	require.NotZero(t, conn.PID())
 	require.Equal(t, byte('I'), conn.TxStatus())
+}
+
+func TestTLSStartup(t *testing.T) {
+	certServer := httptest.NewTLSServer(nil)
+	cert := certServer.TLS.Certificates[0]
+	roots := x509.NewCertPool()
+	roots.AddCert(certServer.Certificate())
+	certServer.Close()
+	ts := startTestServer(t, func(c *Config) {
+		c.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	})
+	cfg := ts.connConfig(t)
+	cfg.TLSConfig = &tls.Config{RootCAs: roots, ServerName: "example.com", MinVersion: tls.VersionTLS12}
+	cfg.Fallbacks = nil
+	conn, err := pgconn.ConnectConfig(testCtx(t), cfg)
+	require.NoError(t, err)
+	defer conn.Close(context.Background())
+	rs, err := execSimple(conn, "select * from t")
+	require.NoError(t, err)
+	require.Len(t, rs[0].Rows, 2)
+
+	cfg.TLSConfig = &tls.Config{ServerName: "untrusted.invalid", MinVersion: tls.VersionTLS12}
+	_, err = pgconn.ConnectConfig(testCtx(t), cfg)
+	require.ErrorContains(t, err, "tls")
+}
+
+func TestSessionParameterValidationAndReset(t *testing.T) {
+	ts := startTestServer(t, nil)
+	conn := ts.mustConnect(t)
+	for _, tc := range []struct{ sql, code string }{
+		{"set datestyle = 'SQL, DMY'", codeFeatureNotSupported},
+		{"set intervalstyle = 'iso_8601'", codeFeatureNotSupported},
+		{"set extra_float_digits = 4", codeInvalidParameterValue},
+		{"set extra_float_digits = 'bad'", codeInvalidParameterValue},
+		{"set standard_conforming_strings = off", codeFeatureNotSupported},
+		{"set timezone = ''", codeInvalidParameterValue},
+		{"set timezone = 'local'", codeInvalidParameterValue},
+		{"reset unsupported", codeFeatureNotSupported},
+		{"savepoint absent", codeNoActiveSQLTransaction},
+		{"release absent", codeNoActiveSQLTransaction},
+		{"rollback to absent", codeNoActiveSQLTransaction},
+		{"deallocate absent", codeInvalidSQLStatementName},
+		{"close absent", codeInvalidCursorName},
+		{"show all", codeFeatureNotSupported},
+	} {
+		_, err := execSimple(conn, tc.sql)
+		require.Equal(t, tc.code, pgErrCode(err), tc.sql)
+	}
+	for _, tc := range []struct{ name, value, reset string }{
+		{"datestyle", "'ISO, MDY'", "ISO, MDY"},
+		{"intervalstyle", "'postgres'", "postgres"},
+		{"standard_conforming_strings", "yes", "on"},
+		{"application_name", "'ide'", ""},
+		{"timezone", "'GMT'", "UTC"},
+		{"extra_float_digits", "-10", "1"},
+		{"statement_timeout", "'2min'", "0"},
+		{"lock_timeout", "'0ms'", "0"},
+		{"idle_in_transaction_session_timeout", "'0s'", "0"},
+	} {
+		_, err := execSimple(conn, "set "+tc.name+" = "+tc.value)
+		require.NoError(t, err)
+		_, err = execSimple(conn, "reset "+tc.name)
+		require.NoError(t, err)
+		rs, err := execSimple(conn, "show "+tc.name)
+		require.NoError(t, err)
+		require.Equal(t, tc.reset, string(rs[0].Rows[0][0]), tc.name)
+	}
+	for _, sql := range []string{"show default_transaction_isolation", "show transaction_read_only",
+		"show in_hot_standby", "show session_authorization"} {
+		rs, err := execSimple(conn, sql)
+		require.NoError(t, err)
+		require.Len(t, rs[0].Rows, 1)
+	}
+}
+
+func TestTransactionFailureRecovery(t *testing.T) {
+	for _, fail := range []string{"BEGIN", "COMMIT", "ROLLBACK"} {
+		t.Run(fail, func(t *testing.T) {
+			ts := startExecServer(t, func(sql string) (Result, error) {
+				if sql == fail {
+					return nil, &DBError{Code: 9999, Message: "transaction failure"}
+				}
+				return defaultExec(sql)
+			})
+			conn := ts.mustConnect(t)
+			if fail != "BEGIN" {
+				_, err := execSimple(conn, "begin")
+				require.NoError(t, err)
+			}
+			_, err := execSimple(conn, strings.ToLower(fail))
+			require.Equal(t, codeInternalError, pgErrCode(err))
+			require.Equal(t, byte('I'), conn.TxStatus())
+			if fail == "COMMIT" {
+				require.Equal(t, []string{"BEGIN", "COMMIT", "ROLLBACK"}, ts.lastDB().history())
+			}
+			_, err = execSimple(conn, "select * from t")
+			require.NoError(t, err)
+		})
+	}
+	ts := startTestServer(t, nil)
+	conn := ts.mustConnect(t)
+	for _, sql := range []string{"release absent", "rollback to absent", "discard all"} {
+		_, err := execSimple(conn, "begin")
+		require.NoError(t, err)
+		_, err = execSimple(conn, sql)
+		code := codeInvalidSavepointSpec
+		if sql == "discard all" {
+			code = codeActiveSQLTransaction
+		}
+		require.Equal(t, code, pgErrCode(err))
+		require.Equal(t, byte('E'), conn.TxStatus())
+		_, err = execSimple(conn, "rollback")
+		require.NoError(t, err)
+	}
 }
 
 func TestStartupFailures(t *testing.T) {
@@ -662,6 +779,42 @@ func TestParseControl(t *testing.T) {
 		{"select * from begin_table", ctlNone, "", false},
 		{"/* c */ DISCARD ALL", ctlDiscardAll, "DISCARD ALL", false},
 		{"DISCARD PLANS", ctlNone, "", false},
+		{"", ctlNone, "", false},
+		{"START", ctlNone, "", false},
+		{"BEGIN ISOLATION", ctlNone, "", false},
+		{"BEGIN ISOLATION LEVEL invalid", ctlNone, "", false},
+		{"BEGIN ISOLATION LEVEL READ", ctlNone, "", false},
+		{"BEGIN ISOLATION LEVEL REPEATABLE", ctlNone, "", false},
+		{"BEGIN READ", ctlNone, "", false},
+		{"BEGIN NOT", ctlNone, "", false},
+		{"BEGIN invalid", ctlNone, "", false},
+		{"BEGIN READ ONLY", ctlBegin, "", true},
+		{"BEGIN DEFERRABLE", ctlBegin, "", true},
+		{"BEGIN READ WRITE, NOT DEFERRABLE", ctlBegin, "BEGIN", false},
+		{"COMMIT invalid", ctlNone, "", false},
+		{"ROLLBACK AND CHAIN", ctlRollback, "", true},
+		{"ROLLBACK invalid", ctlNone, "", false},
+		{"ROLLBACK TO", ctlNone, "", false},
+		{"SAVEPOINT", ctlNone, "", false},
+		{"RELEASE", ctlNone, "", false},
+		{"SET TIME", ctlNone, "", false},
+		{"SET x", ctlNone, "", false},
+		{"SET 1 = 2", ctlNone, "", false},
+		{"SET x = -", ctlNone, "", false},
+		{"SET extra_float_digits = +2", ctlSet, "SET", false},
+		{"RESET", ctlNone, "", false},
+		{"SHOW", ctlNone, "", false},
+		{"SHOW 1", ctlNone, "", false},
+		{"DEALLOCATE", ctlNone, "", false},
+		{"UNLISTEN", ctlNone, "", false},
+		{"DECLARE", ctlNone, "", false},
+		{"DECLARE c", ctlNone, "", false},
+		{"DECLARE c NO CURSOR FOR select 1", ctlNone, "", false},
+		{"DECLARE c CURSOR WITH FOR select 1", ctlNone, "", false},
+		{"DECLARE c CURSOR FOR", ctlNone, "", false},
+		{"FETCH 999999999999999999999999999999 FROM c", ctlNone, "", false},
+		{"FETCH", ctlNone, "", false},
+		{"CLOSE", ctlNone, "", false},
 	}
 	for _, tc := range tests {
 		ctl := s.parseControl(tokenize(tc.sql))

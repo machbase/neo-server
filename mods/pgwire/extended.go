@@ -136,8 +136,7 @@ func (s *session) handleExtended(msg pgproto3.FrontendMessage) *pgError {
 		defer s.setRunning(false)
 		return s.handleExecute(m)
 	case *pgproto3.Close:
-		s.handleClose(m)
-		return nil
+		return s.handleClose(m)
 	}
 	return newError(codeProtocolViolation, "unexpected message type %T", msg)
 }
@@ -595,7 +594,7 @@ func (s *session) startPortal(p *portal) *pgError {
 	return nil
 }
 
-func (s *session) handleClose(m *pgproto3.Close) {
+func (s *session) handleClose(m *pgproto3.Close) *pgError {
 	switch m.ObjectType {
 	case 'S':
 		if st, ok := s.stmts[m.Name]; ok {
@@ -607,8 +606,11 @@ func (s *session) handleClose(m *pgproto3.Close) {
 			p.close()
 			delete(s.portals, m.Name)
 		}
+	default:
+		return newError(codeProtocolViolation, "invalid CLOSE message subtype %d", m.ObjectType)
 	}
 	s.be.Send(&pgproto3.CloseComplete{})
+	return nil
 }
 
 // closePortals closes portals. With all false, cursors are kept.

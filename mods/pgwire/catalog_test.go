@@ -3,6 +3,7 @@ package pgwire
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -276,7 +277,6 @@ func TestInformationSchema(t *testing.T) {
 		query("select c.column_name, c.ordinal_position, c.is_nullable, c.character_maximum_length, c.udt_name from information_schema.columns c where c.table_name = 't' and c.column_name in ('name', 'value') limit 5"))
 	// Only the columns of the matching table are read.
 	require.NotContains(t, strings.Join(ts.lastDB().history(), "\n"), "TABLE_ID = 20")
-
 	// Unsupported shapes keep the empty answer of system catalog queries.
 	for _, sql := range []string{
 		"select table_name from information_schema.columns where x = 1 order by 1",
@@ -285,4 +285,304 @@ func TestInformationSchema(t *testing.T) {
 	} {
 		require.Empty(t, query(sql), sql)
 	}
+}
+
+func TestInformationSchemaPredicates(t *testing.T) {
+	ts := startTestServer(t, nil)
+	conn := ts.mustConnect(t)
+	for _, tc := range []struct {
+		where string
+		args  [][]byte
+		names []string
+	}{
+		{"table_name != 'other'", nil, []string{"t"}},
+		{"table_name not like 'o%'", nil, []string{"t"}},
+		{"table_name not in ('other', 'absent')", nil, []string{"t"}},
+		{"table_name in ('other', 'absent')", nil, []string{"other"}},
+		{"table_name <> $1", [][]byte{nil}, nil},
+		{"table_name not like $1", [][]byte{nil}, nil},
+		{"table_name not in ('absent', $1)", [][]byte{nil}, nil},
+		{"table_name in ('t', $1)", [][]byte{nil}, []string{"t"}},
+		{"column_default = ''", nil, nil},
+		{"column_default <> 'x'", nil, nil},
+	} {
+		t.Run(tc.where, func(t *testing.T) {
+			view := "tables"
+			if strings.Contains(tc.where, "column_default") {
+				view = "columns"
+			}
+			where := tc.where
+			if view == "columns" {
+				where += " and table_name = 't'"
+			}
+			r := conn.ExecParams(testCtx(t), "select table_name from information_schema."+view+" where "+where,
+				tc.args, nil, nil, nil).Read()
+			require.NoError(t, r.Err)
+			var names []string
+			for _, row := range r.Rows {
+				names = append(names, string(row[0]))
+			}
+			require.Equal(t, tc.names, names)
+		})
+	}
+	r := conn.ExecParams(testCtx(t), "select x.* from information_schema.tables as x limit 1", nil, nil, nil, nil).Read()
+	require.NoError(t, r.Err)
+	require.Len(t, r.Rows, 1)
+	require.Len(t, r.FieldDescriptions, len(infoSchemaColumns["tables"]))
+	r = conn.ExecParams(testCtx(t), "select table_name n from information_schema.tables limit 0", nil, nil, nil, nil).Read()
+	require.NoError(t, r.Err)
+	require.Empty(t, r.Rows)
+	desc, err := conn.Prepare(testCtx(t), "limited", "select table_name n from information_schema.tables limit 0", nil)
+	require.NoError(t, err)
+	require.Len(t, desc.Fields, 1)
+	require.Equal(t, "n", desc.Fields[0].Name)
+}
+
+func TestInformationSchemaColumnTypes(t *testing.T) {
+	for _, tc := range []struct {
+		typ       api.ColumnType
+		data, udt string
+		precision string
+	}{
+		{api.ColumnTypeShort, "smallint", "int2", "16"},
+		{api.ColumnTypeUShort, "integer", "int4", "32"},
+		{api.ColumnTypeInteger, "integer", "int4", "32"},
+		{api.ColumnTypeUInteger, "bigint", "int8", "64"},
+		{api.ColumnTypeLong, "bigint", "int8", "64"},
+		{api.ColumnTypeULong, "numeric", "numeric", ""},
+		{api.ColumnTypeFloat, "real", "float4", "24"},
+		{api.ColumnTypeDouble, "double precision", "float8", "53"},
+		{api.ColumnTypeDecimal, "numeric", "numeric", "10"},
+		{api.ColumnTypeVarchar, "character varying", "varchar", ""},
+		{api.ColumnTypeText, "text", "text", ""},
+		{api.ColumnTypeDatetime, "timestamp with time zone", "timestamptz", ""},
+		{api.ColumnTypeIPv4, "inet", "inet", ""},
+		{api.ColumnTypeIPv6, "inet", "inet", ""},
+		{api.ColumnTypeBinary, "bytea", "bytea", ""},
+		{api.ColumnTypeJSON, "json", "json", ""},
+		{api.ColumnTypeInt16Array, "ARRAY", "_int2", ""},
+		{api.ColumnTypeInt32Array, "ARRAY", "_int4", ""},
+		{api.ColumnTypeInt64Array, "ARRAY", "_int8", ""},
+		{api.ColumnTypeFloatArray, "ARRAY", "_float4", ""},
+		{api.ColumnTypeDoubleArray, "ARRAY", "_float8", ""},
+		{api.ColumnTypeUInt64Array, "ARRAY", "_numeric", ""},
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			db := &fakeDB{alive: true, exec: func(sql string) (Result, error) {
+				if strings.Contains(sql, "M$SYS_COLUMNS") {
+					return newStaticResult(nil, []any{`Mixed"Name`, int32(tc.typ), int64(40), int32(10), int32(2), int64(0)},
+						[]any{nil}, []any{nil, nil, nil, nil, nil, nil}), nil
+				}
+				return defaultExec(sql)
+			}}
+			s := newSession(nil, nil)
+			s.db, s.dbUser, s.database = db, "SYS", "machbase"
+			cq := matchCatalog(tokenize(`select column_name, data_type, udt_name, numeric_precision,
+							quote_ident(column_name), quote_ident(ordinal_position)
+							from information_schema.columns where table_name = 't'`))
+			require.NotNil(t, cq)
+			res, perr := cq.run(s, nil)
+			require.Nil(t, perr)
+			rows := drain(t, res)
+			require.Len(t, rows, 1)
+			require.Len(t, rows[0], 6)
+			require.Equal(t, []any{`Mixed"Name`, tc.data, tc.udt}, rows[0][:3])
+			require.Equal(t, []any{`"Mixed""Name"`, `"1"`}, rows[0][4:])
+			if tc.precision == "" {
+				require.Nil(t, rows[0][3])
+			} else {
+				require.Equal(t, tc.precision, valueString(rows[0][3], nil))
+			}
+			require.Equal(t, oidText, cq.cols[5].OID)
+		})
+	}
+}
+
+func TestCatalogFailurePropagation(t *testing.T) {
+	for _, stage := range []string{"M$SYS_USERS", "M$SYS_TABLES", "M$SYS_COLUMNS"} {
+		for _, fetch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/fetch=%t", stage, fetch), func(t *testing.T) {
+				failure := &DBError{Code: machbaseQueryCanceledCode, Message: "catalog canceled"}
+				var result *failingResult
+				ts := startExecServer(t, func(sql string) (Result, error) {
+					if strings.Contains(sql, stage) {
+						if !fetch {
+							return nil, failure
+						}
+						result = &failingResult{Result: newStaticResult(nil), err: failure}
+						return result, nil
+					}
+					return defaultExec(sql)
+				})
+				conn := ts.mustConnect(t)
+				type query struct {
+					sql  string
+					args [][]byte
+				}
+				queries := []query{
+					{"select column_name from information_schema.columns where table_name = 't'", nil},
+					{metaSQL(t, "jdbc_columns"), [][]byte{[]byte("t"), []byte("%")}},
+					{metaSQL(t, "jdbc_primary_keys"), [][]byte{[]byte("public"), []byte("t")}},
+					{metaSQL(t, "psql_d_columns", "%OID%", "21"), nil},
+				}
+				if stage != "M$SYS_COLUMNS" {
+					queries = append(queries,
+						query{metaSQL(t, "jdbc_tables"), [][]byte{[]byte("%")}},
+						query{metaSQL(t, "psql_dt"), nil})
+				}
+				for _, q := range queries {
+					r := conn.ExecParams(testCtx(t), q.sql, q.args, nil, nil, nil).Read()
+					require.Equal(t, codeQueryCanceled, pgErrCode(r.Err), q.sql)
+					if fetch {
+						require.True(t, result.closed)
+					}
+				}
+				_, err := execSimple(conn, "select * from t")
+				require.NoError(t, err)
+			})
+		}
+	}
+}
+
+func TestCatalogMalformedMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rows [][]any
+		code string
+	}{
+		{"missing user", nil, ""},
+		{"empty user row", [][]any{{}}, ""},
+		{"null user id", [][]any{{nil}}, codeInternalError},
+		{"invalid user id", [][]any{{"bad"}}, codeInternalError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSession(nil, nil)
+			s.db = &fakeDB{alive: true, exec: func(string) (Result, error) { return newStaticResult(nil, tc.rows...), nil }}
+			tables, perr := s.listTables()
+			require.Empty(t, tables)
+			if tc.code == "" {
+				require.Nil(t, perr)
+			} else {
+				require.Equal(t, tc.code, perr.Code)
+			}
+		})
+	}
+	s := newSession(nil, nil)
+	s.db = &fakeDB{alive: true, exec: func(sql string) (Result, error) {
+		if strings.Contains(sql, "M$SYS_USERS") {
+			return newStaticResult(nil, []any{"1"}), nil
+		}
+		return newStaticResult(nil, []any{}, []any{nil, int64(1)}, []any{"BAD", "bad"},
+			[]any{"_HIDDEN", int64(2)}, []any{"VISIBLE", "42"}), nil
+	}}
+	tables, perr := s.listTables()
+	require.Nil(t, perr)
+	require.Equal(t, []tableInfo{{name: "VISIBLE", id: 42}}, tables)
+}
+
+func TestCatalogReflectionFailures(t *testing.T) {
+	data, err := os.ReadFile("testdata/sqlalchemy_reflect.json")
+	require.NoError(t, err)
+	var queries []reflectQuery
+	require.NoError(t, json.Unmarshal(data, &queries))
+	for _, i := range []int{0, 1, 3, 6, 8, 10, 11} {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			q := queries[i]
+			args := make([]any, len(q.Params))
+			for j, p := range q.Params {
+				if p == "pa_lookup" {
+					p = "t"
+				}
+				args[j] = p
+			}
+			cq := matchCatalog(tokenize(q.SQL))
+			require.NotNil(t, cq)
+			for _, stage := range []string{"M$SYS_USERS", "M$SYS_COLUMNS"} {
+				if stage == "M$SYS_COLUMNS" && i != 3 {
+					continue
+				}
+				s := newSession(nil, nil)
+				s.dbUser = "SYS"
+				s.db = &fakeDB{alive: true, exec: func(sql string) (Result, error) {
+					if strings.Contains(sql, stage) {
+						return nil, &DBError{Code: machbaseQueryCanceledCode, Message: "catalog interrupted"}
+					}
+					return defaultExec(sql)
+				}}
+				res, perr := cq.run(s, args)
+				require.Nil(t, res)
+				require.NotNil(t, perr)
+				require.Equal(t, codeQueryCanceled, perr.Code)
+			}
+		})
+	}
+}
+
+func TestInformationSchemaUnsupportedShapes(t *testing.T) {
+	for _, sql := range []string{
+		"select table_name from information_schema.schemata",
+		"select table_name from information_schema.tables limit 999999999999999999999999999",
+		"select table_name from information_schema.tables limit 1 offset 1",
+		"select quote_ident() from information_schema.tables",
+		"select table_name as x y from information_schema.tables",
+		"select table_name from information_schema.tables where 1 = 'x'",
+		"select table_name from information_schema.tables where table_name > 'x'",
+		"select table_name from information_schema.tables where table_name in 't'",
+		"select table_name from information_schema.tables where table_name = $0",
+		"select table_name from information_schema.tables where table_name = $999999999999999999999999999",
+		"select table_name from information_schema.tables where table_name in (upper('t'))",
+		"select pg_catalog.pg_class.relname from pg_catalog.pg_class where pg_catalog.pg_class.relname = $0",
+		"select pg_catalog.pg_class.relname from pg_catalog.pg_class where relname = 't'",
+		"select pg_catalog.pg_class.relname from pg_catalog.pg_class where pg_catalog.pg_class.relkind = any (array[$0])",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			toks := tokenize(sql)
+			require.Nil(t, matchInfoSchema(toks))
+			if cq := matchCatalog(toks); cq != nil {
+				res, perr := cq.run(newSession(nil, nil), nil)
+				require.Nil(t, perr)
+				require.Empty(t, drain(t, res))
+			}
+		})
+	}
+}
+
+func TestJDBCTableKinds(t *testing.T) {
+	ts := startExecServer(t, func(sql string) (Result, error) {
+		if strings.Contains(sql, "M$SYS_TABLES") {
+			return newStaticResult(nil, []any{"A_LOG", int64(1), int32(0)},
+				[]any{"B_FIXED", int64(2), int32(1)}, []any{"C_VOLATILE", int64(3), int32(3)},
+				[]any{"D_LOOKUP", int64(4), int32(4)}, []any{"E_TAG", int64(5), int32(6)},
+				[]any{"F_TX", int64(6), int32(8)}, []any{"G_UNKNOWN", int64(7), int32(99)}), nil
+		}
+		return defaultExec(sql)
+	})
+	conn := ts.mustConnect(t)
+	r := toMetaResult(t, conn.ExecParams(testCtx(t), metaSQL(t, "jdbc_tables"),
+		[][]byte{[]byte("%")}, nil, nil, nil).Read())
+	require.Equal(t, []string{"a_log", "b_fixed", "c_volatile", "d_lookup", "e_tag", "f_tx", "g_unknown"}, r.col("TABLE_NAME"))
+	require.Equal(t, []string{"Machbase log table", "Machbase fixed table", "Machbase volatile table",
+		"Machbase lookup table", "Machbase tag table", "Machbase transaction table", "<null>"}, r.col("REMARKS"))
+}
+
+func TestPsqlRoleFilteringAndFailure(t *testing.T) {
+	sql := strings.Replace(metaSQL(t, "psql_du"), "ORDER BY 1", "AND r.rolname OPERATOR(pg_catalog.~) '^(sys)$' ORDER BY 1", 1)
+	cq := matchCatalog(tokenize(sql))
+	require.NotNil(t, cq)
+	s := newSession(nil, nil)
+	s.db = &fakeDB{alive: true, exec: func(string) (Result, error) {
+		return newStaticResult(nil, []any{}, []any{nil}, []any{"SYS"}, []any{"OTHER"}), nil
+	}}
+	res, perr := cq.run(s, nil)
+	require.Nil(t, perr)
+	rows := drain(t, res)
+	require.Len(t, rows, 1)
+	require.Equal(t, "sys", rows[0][0])
+	require.Equal(t, true, rows[0][1])
+	s.db = &fakeDB{alive: true, exec: func(string) (Result, error) {
+		return nil, &DBError{Code: machbaseQueryCanceledCode, Message: "role lookup canceled"}
+	}}
+	res, perr = cq.run(s, nil)
+	require.Nil(t, res)
+	require.Equal(t, codeQueryCanceled, perr.Code)
 }

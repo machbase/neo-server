@@ -3,6 +3,7 @@ package pgwire
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"math/big"
 	"net"
@@ -19,6 +20,139 @@ import (
 	"github.com/machbase/neo-client/v2/api"
 	"github.com/stretchr/testify/require"
 )
+
+func TestExtendedValidationAndRecovery(t *testing.T) {
+	ts := startTestServer(t, nil)
+	for _, tc := range []struct {
+		name string
+		msgs []pgproto3.FrontendMessage
+		code string
+	}{
+		{"multiple statements", []pgproto3.FrontendMessage{&pgproto3.Parse{Query: "select * from t; select * from t"}}, codeSyntaxError},
+		{"invalid declaration", []pgproto3.FrontendMessage{&pgproto3.Parse{Query: "declare c scroll cursor for select * from t"}}, codeFeatureNotSupported},
+		{"invalid control", []pgproto3.FrontendMessage{&pgproto3.Parse{Query: "set local timezone = 'UTC'"}}, codeFeatureNotSupported},
+		{"missing portal description", []pgproto3.FrontendMessage{&pgproto3.Describe{ObjectType: 'P', Name: "absent"}}, codeInvalidCursorName},
+		{"invalid description subtype", []pgproto3.FrontendMessage{&pgproto3.Describe{ObjectType: 'X'}}, codeProtocolViolation},
+		{"invalid close subtype", []pgproto3.FrontendMessage{&pgproto3.Close{ObjectType: 'X'}}, codeProtocolViolation},
+		{"missing argument", []pgproto3.FrontendMessage{
+			&pgproto3.Parse{Query: "select * from t where name = $1"}, &pgproto3.Bind{},
+		}, codeProtocolViolation},
+		{"invalid argument format", []pgproto3.FrontendMessage{
+			&pgproto3.Parse{Query: "select * from t where name = $1"},
+			&pgproto3.Bind{Parameters: [][]byte{[]byte("a")}, ParameterFormatCodes: []int16{2}},
+		}, codeProtocolViolation},
+		{"wrong argument format count", []pgproto3.FrontendMessage{
+			&pgproto3.Parse{Query: "select * from t where name = $1"},
+			&pgproto3.Bind{Parameters: [][]byte{[]byte("a")}, ParameterFormatCodes: []int16{0, 1}},
+		}, codeProtocolViolation},
+		{"wrong result format count", []pgproto3.FrontendMessage{
+			&pgproto3.Parse{Query: "select * from t"}, &pgproto3.Bind{ResultFormatCodes: []int16{0, 1}},
+		}, codeProtocolViolation},
+		{"invalid binary argument", []pgproto3.FrontendMessage{
+			&pgproto3.Parse{Query: "select * from t where name = $1", ParameterOIDs: []uint32{oidInt4}},
+			&pgproto3.Bind{Parameters: [][]byte{{1}}, ParameterFormatCodes: []int16{1}},
+		}, codeInvalidBinaryRepresentation},
+		{"duplicate portal", []pgproto3.FrontendMessage{
+			&pgproto3.Parse{Query: "select * from t"},
+			&pgproto3.Bind{DestinationPortal: "p"}, &pgproto3.Bind{DestinationPortal: "p"},
+		}, codeDuplicateCursor},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := ts.mustConnect(t)
+			msgs := roundTrip(t, conn, tc.msgs...)
+			require.Contains(t, msgTypes(msgs), "ErrorResponse:"+tc.code)
+			require.Equal(t, "ReadyForQuery:I", msgTypes(msgs)[len(msgs)-1])
+			res, err := execSimple(conn, "select * from t")
+			require.NoError(t, err)
+			require.Len(t, res[0].Rows, 2)
+		})
+	}
+}
+
+func TestExtendedCloseAndReuse(t *testing.T) {
+	ts := startTestServer(t, nil)
+	conn := ts.mustConnect(t)
+	msgs := roundTrip(t, conn,
+		&pgproto3.Parse{Name: "s", Query: "select * from t"},
+		&pgproto3.Bind{PreparedStatement: "s", DestinationPortal: "p"},
+		&pgproto3.Execute{Portal: "p", MaxRows: 1},
+		&pgproto3.Close{ObjectType: 'P', Name: "p"},
+		&pgproto3.Close{ObjectType: 'S', Name: "s"},
+		&pgproto3.Close{ObjectType: 'P', Name: "absent"},
+		&pgproto3.Close{ObjectType: 'S', Name: "absent"},
+		&pgproto3.Parse{Name: "s", Query: "select * from t"},
+		&pgproto3.Bind{PreparedStatement: "s", DestinationPortal: "p"},
+		&pgproto3.Describe{ObjectType: 'P', Name: "p"},
+		&pgproto3.Execute{Portal: "p"},
+	)
+	require.Equal(t, []string{"ParseComplete", "BindComplete", "DataRow", "PortalSuspended",
+		"CloseComplete", "CloseComplete", "CloseComplete", "CloseComplete", "ParseComplete",
+		"BindComplete", "RowDescription", "DataRow", "DataRow", "CommandComplete:SELECT 2", "ReadyForQuery:I"}, msgTypes(msgs))
+
+	for _, tc := range []struct{ sql, tag string }{
+		{"", "EmptyQueryResponse"},
+		{"delete from t", "CommandComplete:DELETE 3"},
+		{"show timezone", "CommandComplete:SHOW"},
+		{"select * from t", "CommandComplete:SELECT 0"},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			msgs := roundTrip(t, conn, &pgproto3.Parse{Query: tc.sql}, &pgproto3.Bind{},
+				&pgproto3.Execute{}, &pgproto3.Execute{})
+			require.Equal(t, tc.tag, msgTypes(msgs)[len(msgs)-2])
+		})
+	}
+}
+
+func TestExtendedStatementLimitAndDeallocate(t *testing.T) {
+	ts := startTestServer(t, nil)
+	conn := ts.mustConnect(t)
+	msgs := make([]pgproto3.FrontendMessage, 0, maxNamedStatements)
+	for i := range maxNamedStatements {
+		msgs = append(msgs, &pgproto3.Parse{Name: fmt.Sprintf("s%d", i), Query: "select * from t"})
+	}
+	require.NotContains(t, msgTypes(roundTrip(t, conn, msgs...)), "ErrorResponse:"+codeConfigLimitExceeded)
+	reply := roundTrip(t, conn, &pgproto3.Parse{Name: "extra", Query: "select * from t"})
+	require.Equal(t, []string{"ErrorResponse:53400", "ReadyForQuery:I"}, msgTypes(reply))
+	_, err := execSimple(conn, "deallocate s0")
+	require.NoError(t, err)
+	reply = roundTrip(t, conn, &pgproto3.Parse{Name: "extra", Query: "select * from t"})
+	require.Equal(t, []string{"ParseComplete", "ReadyForQuery:I"}, msgTypes(reply))
+	_, err = execSimple(conn, "deallocate all")
+	require.NoError(t, err)
+	reply = roundTrip(t, conn, &pgproto3.Describe{ObjectType: 'S', Name: "extra"})
+	require.Equal(t, []string{"ErrorResponse:26000", "ReadyForQuery:I"}, msgTypes(reply))
+}
+
+func TestResultReadFailureRecovery(t *testing.T) {
+	for _, sql := range []string{"select broken", "declare c cursor for select broken", "COPY (select broken) TO STDOUT"} {
+		t.Run(sql, func(t *testing.T) {
+			var result *failingResult
+			ts := startExecServer(t, func(sql string) (Result, error) {
+				if sql == "select broken" {
+					result = &failingResult{Result: &fakeResult{kind: "select",
+						cols: []Column{{Name: "V", Type: api.SqlTypeInt32}}},
+						err: &DBError{Code: machbaseQueryCanceledCode, Message: "fetch canceled"}}
+					return result, nil
+				}
+				return defaultExec(sql)
+			})
+			conn := ts.mustConnect(t)
+			if strings.HasPrefix(sql, "declare") {
+				_, err := execSimple(conn, sql)
+				require.NoError(t, err)
+				_, err = execSimple(conn, "move all from c")
+				require.Equal(t, codeQueryCanceled, pgErrCode(err))
+				require.True(t, result.closed)
+			} else {
+				res := conn.ExecParams(testCtx(t), sql, nil, nil, nil, nil).Read()
+				require.Equal(t, codeQueryCanceled, pgErrCode(res.Err))
+				require.True(t, result.closed)
+			}
+			_, err := execSimple(conn, "select * from t")
+			require.NoError(t, err)
+		})
+	}
+}
 
 func testCtx(t *testing.T) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1141,4 +1275,123 @@ func TestDDLInTransaction(t *testing.T) {
 	_, err = execSimple(conn, "create table w (id int)")
 	require.NoError(t, err)
 	require.Equal(t, []string{"create table w (id int)"}, db.history()[n:])
+}
+
+func TestDDLTransactionRestartFailures(t *testing.T) {
+	for _, fail := range []string{"ROLLBACK", "BEGIN"} {
+		t.Run(fail, func(t *testing.T) {
+			begins := 0
+			ts := startExecServer(t, func(sql string) (Result, error) {
+				if sql == "BEGIN" {
+					begins++
+				}
+				if sql == fail && (fail != "BEGIN" || begins > 1) {
+					return nil, &DBError{Code: 9999, Message: "cannot change engine transaction"}
+				}
+				if sql == "create table x (id int)" {
+					return &fakeResult{kind: "other"}, nil
+				}
+				return defaultExec(sql)
+			})
+			c := ts.rawConnect(t)
+			c.send(t, &pgproto3.Query{String: "begin"})
+			c.untilReady(t)
+			c.send(t, &pgproto3.Query{String: "create table x (id int)"})
+			if fail == "BEGIN" {
+				_, ok := c.receive(t).(*pgproto3.NoticeResponse)
+				require.True(t, ok)
+				_, ok = c.receive(t).(*pgproto3.CommandComplete)
+				require.True(t, ok)
+				c.expectFatal(t, codeConnectionFailure)
+			} else {
+				require.Equal(t, []string{"ErrorResponse:XX000", "ReadyForQuery:E"}, msgTypes(c.untilReady(t)))
+				require.NotContains(t, ts.lastDB().history(), "create table x (id int)")
+			}
+		})
+	}
+}
+
+func TestCursorDefinitionAndPreparedFetch(t *testing.T) {
+	ts := startTestServer(t, nil)
+	conn := ts.mustConnect(t)
+	_, err := execSimple(conn, "declare c binary cursor with hold for select * from t")
+	require.NoError(t, err)
+	_, err = execSimple(conn, "declare c cursor for select * from t")
+	require.Equal(t, codeDuplicateCursor, pgErrCode(err))
+	_, err = execSimple(conn, "declare d cursor for delete from t")
+	require.Equal(t, codeInvalidCursorDefinition, pgErrCode(err))
+	_, err = execSimple(conn, "declare d cursor for select * from nothing")
+	require.Equal(t, codeUndefinedTable, pgErrCode(err))
+	desc, err := conn.Prepare(testCtx(t), "fetch", "fetch 1 from c", nil)
+	require.NoError(t, err)
+	require.Len(t, desc.Fields, 4)
+	r := conn.ExecPrepared(testCtx(t), "fetch", nil, nil, nil).Read()
+	require.NoError(t, r.Err)
+	require.Equal(t, "FETCH 1", r.CommandTag.String())
+	require.Len(t, r.Rows, 1)
+	_, err = execSimple(conn, "close c")
+	require.NoError(t, err)
+	r = conn.ExecPrepared(testCtx(t), "fetch", nil, nil, nil).Read()
+	require.Equal(t, codeInvalidCursorName, pgErrCode(r.Err))
+	_, err = conn.Prepare(testCtx(t), "missing", "fetch 1 from c", nil)
+	require.Equal(t, codeInvalidCursorName, pgErrCode(err))
+}
+
+func TestExtendedEngineFailurePaths(t *testing.T) {
+	ts := startTestServer(t, func(c *Config) {
+		orig := c.Connector
+		c.Connector = func(ctx context.Context, user, password string) (DBConn, error) {
+			db, err := orig(ctx, user, password)
+			if err == nil {
+				db.(*fakeDB).paramTypes = map[string][]Param{
+					"select * from t where name = ?": {{Type: api.SqlTypeString}, {Type: api.SqlTypeString}},
+					"insert into t values(?, ?, ?)":  {{Type: api.SqlTypeInt16}, {Type: api.SqlTypeString}, {Type: api.SqlTypeString}},
+				}
+			}
+			return db, err
+		}
+	})
+	conn := ts.mustConnect(t)
+	msgs := roundTrip(t, conn, &pgproto3.Parse{Query: "select * from t where name = $1"})
+	require.Equal(t, []string{"ErrorResponse:42601", "ReadyForQuery:I"}, msgTypes(msgs))
+	msgs = roundTrip(t, conn, &pgproto3.Parse{Query: "insert into t values($1, $2, $3)"},
+		&pgproto3.Bind{Parameters: [][]byte{[]byte("bad"), nil, nil}})
+	require.Equal(t, []string{"ParseComplete", "ErrorResponse:22P02", "ReadyForQuery:I"}, msgTypes(msgs))
+	msgs = roundTrip(t, conn, &pgproto3.Parse{Name: "s", Query: "select * from t"},
+		&pgproto3.Bind{PreparedStatement: "s"}, &pgproto3.Close{ObjectType: 'S', Name: "s"}, &pgproto3.Execute{})
+	require.Equal(t, []string{"ParseComplete", "BindComplete", "CloseComplete", "ErrorResponse:26000", "ReadyForQuery:I"}, msgTypes(msgs))
+
+	_, err := execSimple(conn, "begin")
+	require.NoError(t, err)
+	msgs = roundTrip(t, conn, &pgproto3.Parse{Name: "active", Query: "select * from t"},
+		&pgproto3.Bind{PreparedStatement: "active", DestinationPortal: "p"})
+	require.Equal(t, []string{"ParseComplete", "BindComplete", "ReadyForQuery:T"}, msgTypes(msgs))
+	_, err = execSimple(conn, "select * from nothing")
+	require.Equal(t, codeUndefinedTable, pgErrCode(err))
+	for _, msg := range []pgproto3.FrontendMessage{
+		&pgproto3.Bind{PreparedStatement: "active", DestinationPortal: "other"},
+		&pgproto3.Execute{Portal: "p"},
+	} {
+		require.Equal(t, []string{"ErrorResponse:25P02", "ReadyForQuery:E"}, msgTypes(roundTrip(t, conn, msg)))
+	}
+	_, err = execSimple(conn, "rollback")
+	require.NoError(t, err)
+}
+
+func TestResultEncodingFailure(t *testing.T) {
+	ts := startExecServer(t, func(sql string) (Result, error) {
+		if sql == "select unencodable" {
+			return &fakeResult{kind: "select", cols: []Column{{Name: "V", Type: api.SqlTypeString}},
+				rows: [][]any{{struct{}{}}}}, nil
+		}
+		return defaultExec(sql)
+	})
+	conn := ts.mustConnect(t)
+	for _, sql := range []string{"select unencodable", "COPY (select unencodable) TO STDOUT"} {
+		r := conn.ExecParams(testCtx(t), sql, nil, nil, nil, nil).Read()
+		require.Equal(t, codeInternalError, pgErrCode(r.Err))
+		require.ErrorContains(t, r.Err, "cannot encode")
+		_, err := execSimple(conn, "select * from t")
+		require.NoError(t, err)
+	}
 }

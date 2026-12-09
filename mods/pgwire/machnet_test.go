@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,6 +62,68 @@ func drain(t *testing.T, res Result) [][]any {
 	}
 	require.NoError(t, res.Close())
 	return rows
+}
+
+func TestMachnetResourceLifecycle(t *testing.T) {
+	ctx := testCtx(t)
+	db, err := machConnector()(ctx, "SYS", "manager")
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	res, err := db.Exec(ctx, "CREATE TABLE mn_lifecycle (id INTEGER, v DOUBLE[4])")
+	require.NoError(t, err)
+	require.NoError(t, res.Close())
+	t.Cleanup(func() {
+		c, err := machConnector()(context.Background(), "SYS", "manager")
+		require.NoError(t, err)
+		defer c.Close()
+		r, err := c.Exec(context.Background(), "DROP TABLE mn_lifecycle")
+		require.NoError(t, err)
+		require.NoError(t, r.Close())
+	})
+	res, err = db.Exec(ctx, "SELECT v FROM mn_lifecycle")
+	require.NoError(t, err)
+	require.Equal(t, api.SqlTypeDoubleArray, res.Columns()[0].Type)
+	require.Equal(t, api.SqlTypeDouble, res.Columns()[0].ElemType)
+	require.Empty(t, drain(t, res))
+	require.NoError(t, res.Close())
+	row, err := res.Next(ctx)
+	require.NoError(t, err)
+	require.Nil(t, row)
+
+	_, err = db.Append(ctx, "MN_LIFECYCLE_MISSING", nil)
+	require.Error(t, err)
+	for _, sql := range []string{"UPDATE mn_lifecycle SET id = 1", "DELETE FROM mn_lifecycle"} {
+		res, err := db.Exec(ctx, sql)
+		require.NoError(t, err)
+		require.Zero(t, res.RowsAffected())
+		if strings.HasPrefix(sql, "UPDATE") {
+			require.True(t, res.IsUpdate())
+		} else {
+			require.True(t, res.IsDelete())
+		}
+		require.NoError(t, res.Close())
+	}
+	app, err := db.Append(ctx, "MN_LIFECYCLE", []string{"ID"})
+	require.NoError(t, err)
+	success, fail, err := app.Close()
+	require.NoError(t, err)
+	require.Zero(t, success)
+	require.Zero(t, fail)
+	_, _, err = app.Close()
+	require.NoError(t, err)
+
+	p, err := db.Prepare(ctx, "SELECT id FROM mn_lifecycle")
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	_, err = p.Execute(ctx, nil)
+	require.Error(t, err)
+	require.ErrorContains(t, p.Close(), "closed")
+	_, err = db.Exec(ctx, "SELECT 1")
+	require.Error(t, err)
+	_, err = db.Prepare(ctx, "SELECT 1")
+	require.Error(t, err)
+	_, err = db.Append(ctx, "MN_LIFECYCLE", nil)
+	require.Error(t, err)
 }
 
 func TestMachnetConn(t *testing.T) {

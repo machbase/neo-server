@@ -8,9 +8,11 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/machbase/neo-client/v2/api"
 	"github.com/stretchr/testify/require"
@@ -20,6 +22,62 @@ import (
 type rawClient struct {
 	conn net.Conn
 	fe   *pgproto3.Frontend
+}
+
+type failingResult struct {
+	Result
+	err    error
+	closed bool
+}
+
+type retryListener struct {
+	net.Listener
+	failures atomic.Int32
+}
+
+func (l *retryListener) Accept() (net.Conn, error) {
+	if l.failures.Add(-1) >= 0 {
+		return nil, errors.New("temporary accept failure")
+	}
+	return l.Listener.Accept()
+}
+
+func TestListenerRecoversFromAcceptFailures(t *testing.T) {
+	ts := startTestServer(t, nil)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+	retry := &retryListener{Listener: ln}
+	retry.failures.Store(3)
+	require.NoError(t, ts.srv.Start(retry))
+	for range 2 {
+		conn, err := pgconn.Connect(testCtx(t), "postgres://sys:manager@"+ln.Addr().String()+"/machbase?sslmode=disable")
+		require.NoError(t, err)
+		_, err = execSimple(conn, "select * from t")
+		require.NoError(t, err)
+		require.NoError(t, conn.Close(context.Background()))
+	}
+	require.Negative(t, retry.failures.Load())
+}
+
+func (r *failingResult) Next(context.Context) ([]any, error) { return nil, r.err }
+func (r *failingResult) Close() error {
+	r.closed = true
+	return r.Result.Close()
+}
+
+func startExecServer(t *testing.T, exec func(string) (Result, error)) *testServer {
+	t.Helper()
+	return startTestServer(t, func(c *Config) {
+		orig := c.Connector
+		c.Connector = func(ctx context.Context, user, password string) (DBConn, error) {
+			db, err := orig(ctx, user, password)
+			if err == nil {
+				db.(*fakeDB).exec = exec
+			}
+			return db, err
+		}
+	})
 }
 
 func (ts *testServer) rawConnect(t *testing.T) *rawClient {
@@ -122,6 +180,94 @@ func TestIdleSessionTimeout(t *testing.T) {
 	}
 	c.expectFatal(t, codeIdleSessionTimeout)
 	waitFor(t, func() bool { return ts.sessionCount() == 0 })
+}
+
+func TestMalformedStartupAndAuthentication(t *testing.T) {
+	ts := startTestServer(t, nil)
+	for _, tc := range []struct {
+		name string
+		code uint32
+		body string
+		want string
+	}{
+		{"unsupported version", 2 << 16, "\x00", codeFeatureNotSupported},
+		{"missing terminator", protocolVersion30, "user", codeProtocolViolation},
+		{"missing value terminator", protocolVersion30, "user\x00sys", codeProtocolViolation},
+		{"trailing data", protocolVersion30, "\x00extra", codeProtocolViolation},
+		{"missing user", protocolVersion30, "\x00", codeInvalidAuthorization},
+		{"replication", protocolVersion30, "user\x00sys\x00replication\x00true\x00\x00", codeFeatureNotSupported},
+		{"malformed options", protocolVersion30, "user\x00sys\x00options\x00-x\x00\x00", codeProtocolViolation},
+		{"invalid encoding option", protocolVersion30, "user\x00sys\x00options\x00-c client_encoding=LATIN1\x00\x00", codeFeatureNotSupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := net.DialTimeout("tcp", ts.addr, time.Second)
+			require.NoError(t, err)
+			defer conn.Close()
+			c := &rawClient{conn: conn, fe: pgproto3.NewFrontend(conn, conn)}
+			packet := binary.BigEndian.AppendUint32(nil, uint32(len(tc.body)+8))
+			packet = binary.BigEndian.AppendUint32(packet, tc.code)
+			_, err = conn.Write(append(packet, tc.body...))
+			require.NoError(t, err)
+			c.expectFatal(t, tc.want)
+		})
+	}
+	conn, err := net.DialTimeout("tcp", ts.addr, time.Second)
+	require.NoError(t, err)
+	defer conn.Close()
+	c := &rawClient{conn: conn, fe: pgproto3.NewFrontend(conn, conn)}
+	c.send(t, &pgproto3.GSSEncRequest{})
+	var reply [1]byte
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, err = io.ReadFull(conn, reply[:])
+	require.NoError(t, err)
+	require.Equal(t, byte('N'), reply[0])
+	c.send(t, &pgproto3.StartupMessage{ProtocolVersion: protocolVersion30, Parameters: map[string]string{"user": "sys"}})
+	_, ok := c.receive(t).(*pgproto3.AuthenticationCleartextPassword)
+	require.True(t, ok)
+	c.send(t, &pgproto3.Query{String: "select * from t"})
+	c.expectFatal(t, codeProtocolViolation)
+}
+
+func TestStartupConnectorFailure(t *testing.T) {
+	ts := startTestServer(t, func(c *Config) {
+		c.Connector = func(context.Context, string, string) (DBConn, error) {
+			return nil, errors.New("backend unavailable")
+		}
+	})
+	_, err := ts.connect(t, "")
+	require.Equal(t, codeConnectionFailure, pgErrCode(err))
+	require.ErrorContains(t, err, "backend unavailable")
+	waitFor(t, func() bool { return ts.sessionCount() == 0 })
+}
+
+func TestServerConfigurationAndClosedLifecycle(t *testing.T) {
+	connector := func(context.Context, string, string) (DBConn, error) { return &fakeDB{alive: true}, nil }
+	for _, cfg := range []Config{
+		{},
+		{Connector: connector, IdleSessionTimeout: -time.Second},
+		{Connector: connector, IdleInTxTimeout: -time.Second},
+	} {
+		_, err := New(cfg)
+		require.Error(t, err)
+	}
+	srv, err := New(Config{Connector: connector})
+	require.NoError(t, err)
+	require.Nil(t, srv.Addr())
+	srv.Stop()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	require.ErrorContains(t, srv.Start(ln), "closed")
+}
+
+func TestFunctionCallAndCopyMessagesOutsideCopy(t *testing.T) {
+	ts := startTestServer(t, nil)
+	c := ts.rawConnect(t)
+	c.send(t, &pgproto3.FunctionCall{Function: 1})
+	require.Equal(t, []string{"ErrorResponse:0A000", "ReadyForQuery:I"}, msgTypes(c.untilReady(t)))
+	c.send(t, &pgproto3.CopyData{Data: []byte("ignored")}, &pgproto3.CopyDone{},
+		&pgproto3.CopyFail{Message: "ignored"}, &pgproto3.Query{String: "select * from t"})
+	require.Contains(t, msgTypes(c.untilReady(t)), "CommandComplete:SELECT 2")
 }
 
 func TestIdleInTransactionTimeout(t *testing.T) {

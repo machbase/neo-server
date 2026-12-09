@@ -660,6 +660,75 @@ func TestCopyUnexpectedMessage(t *testing.T) {
 	require.IsType(t, &pgproto3.CopyInResponse{}, msg)
 }
 
+func TestCopyFromOversizedMessageAndEOF(t *testing.T) {
+	ts := startCopyServer(t, nil)
+	for _, oversized := range []bool{false, true} {
+		c := ts.rawConnect(t)
+		c.send(t, &pgproto3.Query{String: "COPY cp (id, name) FROM STDIN"})
+		require.IsType(t, &pgproto3.CopyInResponse{}, c.receive(t))
+		if oversized {
+			_, err := c.conn.Write([]byte{'d', 0x7f, 0xff, 0xff, 0xff})
+			require.NoError(t, err)
+			c.expectFatal(t, codeProtocolViolation)
+		} else {
+			require.NoError(t, c.conn.Close())
+		}
+		waitFor(t, func() bool { return ts.sessionCount() == 0 })
+		for _, db := range ts.allDBs() {
+			require.True(t, db.isClosed())
+		}
+	}
+}
+
+func TestCopyAuxiliaryConnectionFailure(t *testing.T) {
+	ts := startTestServer(t, func(c *Config) {
+		orig := c.Connector
+		opens := 0
+		c.Connector = func(ctx context.Context, user, password string) (DBConn, error) {
+			opens++
+			if opens > 1 {
+				return nil, errors.New("append connection unavailable")
+			}
+			return orig(ctx, user, password)
+		}
+	})
+	conn := ts.mustConnect(t)
+	_, err := conn.CopyFrom(testCtx(t), strings.NewReader("a\n"), "COPY t FROM STDIN")
+	require.Equal(t, codeInternalError, pgErrCode(err))
+	require.ErrorContains(t, err, "append connection unavailable")
+	_, err = execSimple(conn, "select * from t")
+	require.NoError(t, err)
+}
+
+func TestCopyAppendRejection(t *testing.T) {
+	for _, tc := range []struct {
+		sql   string
+		alive bool
+		code  string
+	}{
+		{"COPY t FROM STDIN", false, codeConnectionFailure},
+		{"COPY t FROM STDIN (ON_ERROR ignore)", true, ""},
+	} {
+		in, app := newTestCopyIn(t, tc.sql, copyTestCols[:1])
+		in.db = &fakeDB{alive: tc.alive}
+		app.reject = func([]any) error { return errors.New("append rejected") }
+		perr := in.feed([]byte("1\n"), true)
+		if tc.code == "" {
+			require.Nil(t, perr)
+			require.EqualValues(t, 1, in.skipped)
+			require.Zero(t, in.queued)
+		} else {
+			require.NotNil(t, perr)
+			require.Equal(t, tc.code, perr.Code)
+		}
+		in.close()
+		require.True(t, app.closed)
+	}
+	in, app := newTestCopyIn(t, "COPY t FROM STDIN", []Column{{Name: "V", Type: api.SqlTypeString, Size: 30}})
+	require.Nil(t, in.feed([]byte("\\x6a\\x4B\\x9\\xZ\n"), true))
+	require.Equal(t, [][]any{{"jK\txZ"}}, app.rows)
+}
+
 // slowReader yields a row every few milliseconds until closed.
 type slowReader struct {
 	stop chan struct{}
