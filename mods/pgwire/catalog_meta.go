@@ -65,6 +65,12 @@ func (s *session) tableColumns(t tableInfo) ([]columnInfo, *pgError) {
 	if perr != nil {
 		return nil, perr
 	}
+	return parseColumns(rows), nil
+}
+
+// parseColumns converts M$SYS_COLUMNS rows (NAME, TYPE, LENGTH, PRECISION,
+// SCALE, FLAG) of one table, ordered by ID, to the visible columns.
+func parseColumns(rows [][]any) []columnInfo {
 	var ret []columnInfo
 	for _, r := range rows {
 		if len(r) < 6 || r[0] == nil {
@@ -83,7 +89,7 @@ func (s *session) tableColumns(t tableInfo) ([]columnInfo, *pgError) {
 		c.flag, _ = catalogInt(r[5])
 		ret = append(ret, c)
 	}
-	return ret, nil
+	return ret
 }
 
 // tableRemark describes the Machbase table type.
@@ -302,24 +308,16 @@ func namedQuery(names []string, types map[string]uint32, rows func(s *session, p
 	}
 }
 
-// catalogUser is the session user as a PG role name.
-func (s *session) catalogUser() string {
-	return strings.ToLower(s.dbUser)
-}
-
-// tablesMatching returns the tables in schema "public" that pass the schema
-// and table name filters.
+// tablesMatching returns the tables of all schemas that pass the schema and
+// table name filters.
 func (s *session) tablesMatching(params []any, schema, table nameFilter) ([]tableInfo, *pgError) {
-	if !schema.match(s, params, "public") {
-		return nil, nil
-	}
-	tables, perr := s.listTables()
+	tables, perr := s.allTables()
 	if perr != nil {
 		return nil, perr
 	}
 	var ret []tableInfo
 	for _, t := range tables {
-		if table.match(s, params, pgColumnName(t.name)) {
+		if s.matchSchema(schema, params, t.schema) && table.match(s, params, pgColumnName(t.name)) {
 			ret = append(ret, t)
 		}
 	}
@@ -336,7 +334,7 @@ func (s *session) tableByOid(f nameFilter, params []any) (*tableInfo, *pgError) 
 	if err != nil {
 		return nil, nil
 	}
-	tables, perr := s.listTables()
+	tables, perr := s.allTables()
 	if perr != nil {
 		return nil, perr
 	}
@@ -370,10 +368,17 @@ func matchMetadata(toks []token, q string) *catalogQuery {
 			return nil
 		}
 		return namedQuery(selectListNames(toks), nil, func(s *session, params []any) ([]metaRow, *pgError) {
-			if !schema.match(s, params, "public") {
-				return nil, nil
+			snap, perr := s.snapshot()
+			if perr != nil {
+				return nil, perr
 			}
-			return []metaRow{{"table_schem": "public", "table_catalog": s.database}}, nil
+			var rows []metaRow
+			for _, sc := range snap.allSchemas(s.currentSchema()) {
+				if s.matchSchema(schema, params, sc.name) {
+					rows = append(rows, metaRow{"table_schem": sc.name, "table_catalog": s.database})
+				}
+			}
+			return rows, nil
 		})
 	case strings.HasPrefix(q, "select current_database ( ) as TABLE_CAT , n . nspname as TABLE_SCHEM , c . relname as TABLE_NAME ,") &&
 		strings.Contains(q, " from pg_catalog . pg_namespace n , pg_catalog . pg_class c "):
@@ -423,10 +428,17 @@ func matchMetadata(toks []token, q string) *catalogQuery {
 			return nil
 		}
 		return namedQuery(selectListNames(toks), nil, func(s *session, params []any) ([]metaRow, *pgError) {
-			if !schema.match(s, params, "public") {
-				return nil, nil
+			snap, perr := s.snapshot()
+			if perr != nil {
+				return nil, perr
 			}
-			return []metaRow{{"name": "public", "owner": s.catalogUser(), "description": "standard public schema"}}, nil
+			var rows []metaRow
+			for _, sc := range snap.userSchemas(s.currentSchema()) {
+				if s.matchSchema(schema, params, sc.name) {
+					rows = append(rows, metaRow{"name": sc.name, "owner": sc.name})
+				}
+			}
+			return rows, nil
 		})
 	case strings.HasPrefix(q, "select d . datname as Name ,") && strings.Contains(q, " from pg_catalog . pg_database d "):
 		// psql \l
@@ -462,7 +474,7 @@ func jdbcTables(toks []token, q string) *catalogQuery {
 		rows := make([]metaRow, len(tables))
 		for i, t := range tables {
 			rows[i] = metaRow{
-				"table_cat": s.database, "table_schem": "public", "table_name": pgColumnName(t.name),
+				"table_cat": s.database, "table_schem": t.schema, "table_name": pgColumnName(t.name),
 				"table_type": "TABLE", "remarks": tableRemark(t),
 				"type_cat": "", "type_schem": "", "type_name": "", "self_referencing_col_name": "", "ref_generation": "",
 			}
@@ -505,7 +517,7 @@ func jdbcColumns(toks []token) *catalogQuery {
 				}
 				pt := c.pgType()
 				rows = append(rows, metaRow{
-					"current_database": s.database, "nspname": "public", "relname": pgColumnName(t.name),
+					"current_database": s.database, "nspname": t.schema, "relname": pgColumnName(t.name),
 					"attname": name, "atttypid": pt.OID, "attnotnull": c.notNull(), "atttypmod": pt.TypeMod,
 					"attlen": typeLen(pt), "typtypmod": int32(-1), "attnum": int64(c.pos),
 					"description": c.remark(), "typbasetype": uint32(0), "typtype": "b",
@@ -544,7 +556,7 @@ func primaryKeyQuery(toks []token, types map[string]uint32) *catalogQuery {
 				seq++
 				pt := c.pgType()
 				rows = append(rows, metaRow{
-					"table_cat": s.database, "table_schem": "public", "table_name": tname,
+					"table_cat": s.database, "table_schem": t.schema, "table_name": tname,
 					"column_name": pgColumnName(c.name), "key_seq": seq, "pk_name": tname + "_pkey",
 					"attname": pgColumnName(c.name), "atttypid": pt.OID, "atttypmod": pt.TypeMod,
 				})
@@ -573,18 +585,29 @@ func psqlRelations(toks []token, q string) *catalogQuery {
 		if !wantTables {
 			return nil, nil
 		}
-		tables, perr := s.tablesMatching(params, schema, table)
+		// Without a schema pattern psql lists the tables visible through
+		// search_path, i.e. the tables of the current schema.
+		var tables []tableInfo
+		var perr *pgError
+		if schema.set {
+			tables, perr = s.tablesMatching(params, schema, table)
+		} else {
+			tables, perr = s.listTables()
+		}
 		if perr != nil {
 			return nil, perr
 		}
-		rows := make([]metaRow, len(tables))
-		for i, t := range tables {
+		var rows []metaRow
+		for _, t := range tables {
 			name := pgColumnName(t.name)
-			rows[i] = metaRow{
-				"oid": uint32(t.id), "nspname": "public", "relname": name,
-				"schema": "public", "name": name, "type": "table", "owner": s.catalogUser(),
-				"persistence": "permanent", "access method": "heap", "description": tableRemark(t),
+			if !table.match(s, params, name) {
+				continue
 			}
+			rows = append(rows, metaRow{
+				"oid": uint32(t.id), "nspname": t.schema, "relname": name,
+				"schema": t.schema, "name": name, "type": "table", "owner": t.schema,
+				"persistence": "permanent", "access method": "heap", "description": tableRemark(t),
+			})
 		}
 		return rows, nil
 	})

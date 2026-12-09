@@ -267,7 +267,7 @@ func TestInformationSchema(t *testing.T) {
 	FROM generate_series(array_lower(string_to_array(current_setting('search_path'),','),1),array_upper(string_to_array(current_setting('search_path'),','),1)) as i,
 	string_to_array(current_setting('search_path'),',') s)`
 	require.Equal(t, [][]string{{"other"}, {"t"}}, query(grafanaTables))
-	require.Equal(t, [][]string{{"machbase", "public", "t", "BASE TABLE"}},
+	require.Equal(t, [][]string{{"machbase", "sys", "t", "BASE TABLE"}},
 		query("SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 't%' ORDER BY table_name"))
 	require.Empty(t, query("select table_name from information_schema.tables where table_schema = 'pg_catalog'"))
 	// Grafana query builder: column list.
@@ -445,39 +445,24 @@ func TestCatalogFailurePropagation(t *testing.T) {
 }
 
 func TestCatalogMalformedMetadata(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		rows [][]any
-		code string
-	}{
-		{"missing user", nil, ""},
-		{"empty user row", [][]any{{}}, ""},
-		{"null user id", [][]any{{nil}}, codeInternalError},
-		{"invalid user id", [][]any{{"bad"}}, codeInternalError},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newSession(nil, nil)
-			s.db = &fakeDB{alive: true, exec: func(string) (Result, error) { return newStaticResult(nil, tc.rows...), nil }}
-			tables, perr := s.listTables()
-			require.Empty(t, tables)
-			if tc.code == "" {
-				require.Nil(t, perr)
-			} else {
-				require.Equal(t, tc.code, perr.Code)
-			}
-		})
-	}
 	s := newSession(nil, nil)
+	s.dbUser = "SYS"
 	s.db = &fakeDB{alive: true, exec: func(sql string) (Result, error) {
 		if strings.Contains(sql, "M$SYS_USERS") {
-			return newStaticResult(nil, []any{"1"}), nil
+			return newStaticResult(nil, []any{}, []any{nil, "X"}, []any{"bad", "Y"}, []any{int64(3), nil},
+				[]any{"1", "SYS"}), nil
 		}
-		return newStaticResult(nil, []any{}, []any{nil, int64(1)}, []any{"BAD", "bad"},
-			[]any{"_HIDDEN", int64(2)}, []any{"VISIBLE", "42"}), nil
+		return newStaticResult(nil, []any{}, []any{nil, int64(1), 0, 1}, []any{"BAD", "bad", 0, 1},
+			[]any{"_HIDDEN", int64(2), 0, 1}, []any{"VISIBLE", "42", 0, 1}, []any{"NOUID", 44, 0, "x"},
+			[]any{"ORPHAN", int64(43), int32(6), int64(9)}), nil
 	}}
 	tables, perr := s.listTables()
 	require.Nil(t, perr)
-	require.Equal(t, []tableInfo{{name: "VISIBLE", id: 42}}, tables)
+	require.Equal(t, []tableInfo{{name: "VISIBLE", id: 42, uid: 1, schema: "sys"}}, tables)
+	tables, perr = s.allTables()
+	require.Nil(t, perr)
+	require.Equal(t, []tableInfo{{name: "VISIBLE", id: 42, uid: 1, schema: "sys"},
+		{name: "ORPHAN", id: 43, typ: 6, uid: 9, schema: "user9"}}, tables)
 }
 
 func TestCatalogReflectionFailures(t *testing.T) {
@@ -550,10 +535,10 @@ func TestInformationSchemaUnsupportedShapes(t *testing.T) {
 func TestJDBCTableKinds(t *testing.T) {
 	ts := startExecServer(t, func(sql string) (Result, error) {
 		if strings.Contains(sql, "M$SYS_TABLES") {
-			return newStaticResult(nil, []any{"A_LOG", int64(1), int32(0)},
-				[]any{"B_FIXED", int64(2), int32(1)}, []any{"C_VOLATILE", int64(3), int32(3)},
-				[]any{"D_LOOKUP", int64(4), int32(4)}, []any{"E_TAG", int64(5), int32(6)},
-				[]any{"F_TX", int64(6), int32(8)}, []any{"G_UNKNOWN", int64(7), int32(99)}), nil
+			return newStaticResult(nil, []any{"A_LOG", int64(1), int32(0), 1},
+				[]any{"B_FIXED", int64(2), int32(1), 1}, []any{"C_VOLATILE", int64(3), int32(3), 1},
+				[]any{"D_LOOKUP", int64(4), int32(4), 1}, []any{"E_TAG", int64(5), int32(6), 1},
+				[]any{"F_TX", int64(6), int32(8), 1}, []any{"G_UNKNOWN", int64(7), int32(99), 1}), nil
 		}
 		return defaultExec(sql)
 	})

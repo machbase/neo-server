@@ -163,6 +163,9 @@ func matchCatalog(toks []token) *catalogQuery {
 	if cq := matchInfoSchema(toks); cq != nil {
 		return cq
 	}
+	if cq := matchVirtualCatalog(toks); cq != nil {
+		return cq
+	}
 	return systemCatalogQuery(toks)
 }
 
@@ -319,48 +322,11 @@ func columnItemName(item []token) string {
 
 // tableInfo is a user table visible through the catalog intercepts.
 type tableInfo struct {
-	name string
-	id   int64
-	typ  int64 // M$SYS_TABLES.TYPE
-}
-
-// listTables returns the user tables owned by the session user. Internal
-// tables (names starting with '_') are excluded.
-func (s *session) listTables() ([]tableInfo, *pgError) {
-	ctx := context.Background()
-	user := strings.ReplaceAll(s.dbUser, "'", "''")
-	rows, perr := s.queryRows(ctx, "SELECT USER_ID FROM M$SYS_USERS WHERE NAME = '"+user+"'")
-	if perr != nil || len(rows) == 0 || len(rows[0]) == 0 {
-		return nil, perr
-	}
-	uid, ok := catalogInt(rows[0][0])
-	if !ok {
-		return nil, newError(codeInternalError, "unexpected user id %v", rows[0][0])
-	}
-	rows, perr = s.queryRows(ctx, "SELECT NAME, ID, TYPE FROM M$SYS_TABLES WHERE USER_ID = "+strconv.FormatInt(uid, 10)+" ORDER BY NAME")
-	if perr != nil {
-		return nil, perr
-	}
-	var tables []tableInfo
-	for _, row := range rows {
-		if len(row) < 2 || row[0] == nil {
-			continue
-		}
-		name := valueString(row[0], nil)
-		if strings.HasPrefix(name, "_") {
-			continue
-		}
-		id, ok := catalogInt(row[1])
-		if !ok {
-			continue
-		}
-		t := tableInfo{name: name, id: id}
-		if len(row) > 2 {
-			t.typ, _ = catalogInt(row[2])
-		}
-		tables = append(tables, t)
-	}
-	return tables, nil
+	name   string
+	id     int64
+	typ    int64  // M$SYS_TABLES.TYPE
+	uid    int64  // owner USER_ID
+	schema string // lower-case owner name
 }
 
 // queryRows runs an internal catalog query and returns all rows.

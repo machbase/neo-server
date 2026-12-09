@@ -10,9 +10,10 @@ import (
 // query builder. Only a single-relation SELECT whose select list items are
 // columns (optionally in quote_ident()) and whose WHERE clause is an AND of
 // simple comparisons is supported; any other shape falls back to the empty
-// answer of systemCatalogQuery. Predicates on table_schema / table_catalog
-// that cannot be evaluated, such as search_path subqueries, are treated as
-// true because "public" is the only schema.
+// answer of systemCatalogQuery. A predicate on table_schema that cannot be
+// evaluated, such as a search_path subquery, selects the current schema (the
+// only schema in search_path); one on table_catalog is treated as true.
+// "public" in a table_schema comparison stands for the current schema.
 
 var infoSchemaColumns = map[string][]string{
 	"tables": {"table_catalog", "table_schema", "table_name", "table_type",
@@ -41,7 +42,7 @@ type infoSchemaItem struct {
 type infoSchemaPred struct {
 	column string
 	quote  bool
-	op     string // "=", "<>", "like", "not like", "in", "not in"
+	op     string // "=", "<>", "like", "not like", "in", "not in", "current"
 	values []nameFilter
 }
 
@@ -251,7 +252,11 @@ func infoSchemaWhere(toks []token, alias string) ([]infoSchemaPred, bool) {
 	for _, part := range splitTopLevel(toks, func(t token) bool { return t.Kind == tokWord && t.Value == "and" }) {
 		p, ok := infoSchemaPredicate(part, alias)
 		if !ok {
-			if p.column == "table_schema" || p.column == "table_catalog" {
+			switch p.column {
+			case "table_schema":
+				preds = append(preds, infoSchemaPred{column: "table_schema", op: "current"})
+				continue
+			case "table_catalog":
 				continue
 			}
 			return nil, false
@@ -331,13 +336,15 @@ func infoSchemaMatch(s *session, params []any, preds []infoSchemaPred, row metaR
 		}
 		var hit bool
 		switch p.op {
+		case "current":
+			hit = v == s.currentSchema()
 		case "=", "<>", "in", "not in":
 			hasNull := false
 			for _, f := range p.values {
 				w, ok := f.value(s, params)
 				if !ok {
 					hasNull = true
-				} else if w == v {
+				} else if w == v || p.column == "table_schema" && w == schemaPublic && v == s.currentSchema() {
 					hit = true
 					break
 				}
@@ -369,13 +376,13 @@ func infoSchemaMatch(s *session, params []any, preds []infoSchemaPred, row metaR
 // whose table-level columns do not pass keep are skipped, so that the
 // columns of other tables are not read.
 func (s *session) infoSchemaRows(view string, keep func(metaRow) bool) ([]metaRow, *pgError) {
-	tables, perr := s.listTables()
+	tables, perr := s.allTables()
 	if perr != nil {
 		return nil, perr
 	}
 	var rows []metaRow
 	for _, t := range tables {
-		base := metaRow{"table_catalog": s.database, "table_schema": "public", "table_name": pgColumnName(t.name)}
+		base := metaRow{"table_catalog": s.database, "table_schema": t.schema, "table_name": pgColumnName(t.name)}
 		if !keep(base) {
 			continue
 		}

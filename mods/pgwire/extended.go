@@ -321,8 +321,8 @@ func (s *session) stmtColumns(st *prepStmt) ([]Column, *pgError) {
 		case ctlShow:
 			return []Column{textColumn(showColumnName(ctl.name))}, nil
 		case ctlSelectValue:
-			col, _ := ctl.selectValue()
-			return []Column{col}, nil
+			cols, _ := ctl.selectValue()
+			return cols, nil
 		case ctlFetch:
 			p, perr := s.lookupCursor(ctl.name)
 			if perr != nil {
