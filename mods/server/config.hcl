@@ -31,6 +31,7 @@ define VARS {
     PG_WIRE_MAX_CONNS   = flag("--pg-wire-max-conns", 100)
     PG_WIRE_IDLE_TIMEOUT       = flag("--pg-wire-idle-timeout", "0")       // 0 disables
     PG_WIRE_IDLE_IN_TX_TIMEOUT = flag("--pg-wire-idle-in-tx-timeout", "0") // 0 disables
+    PG_WIRE_WRITE_TIMEOUT      = flag("--pg-wire-write-timeout", "5m")     // 0 disables
     MQTT_MAXMESSAGE   = flag("--mqtt-max-message", 1048576) // 1MB
     MQTT_PERSISTENCE  = flag("--mqtt-persistence", false)
 
@@ -146,11 +147,11 @@ module "machbase.com/neo-server" {
             EnablePersistence   = VARS_MQTT_PERSISTENCE
         }
         PgWire = {
-            ListenHost          = VARS_PG_WIRE_LISTEN_HOST
-            Port                = VARS_PG_WIRE_LISTEN_PORT
+            Listeners           = [ "tcp://${VARS_PG_WIRE_LISTEN_HOST}:${VARS_PG_WIRE_LISTEN_PORT}" ]
             MaxConns            = VARS_PG_WIRE_MAX_CONNS
             IdleTimeout         = VARS_PG_WIRE_IDLE_TIMEOUT
             IdleInTxTimeout     = VARS_PG_WIRE_IDLE_IN_TX_TIMEOUT
+            WriteTimeout        = VARS_PG_WIRE_WRITE_TIMEOUT
         }
         Jwt = {
             AtDuration = flag("--jwt-at-expire", "5m")

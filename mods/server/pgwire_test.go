@@ -15,30 +15,56 @@ func TestPgWireConfig(t *testing.T) {
 	tests := []struct {
 		name    string
 		args    []string
-		port    int
-		host    string
+		addrs   []string
 		wantErr bool
 	}{
-		{name: "default", args: nil, port: 5655, host: "127.0.0.1"},
-		{name: "custom", args: []string{"--pg-wire-port", "25655", "--pg-wire-listen-host", "0.0.0.0"}, port: 25655, host: "0.0.0.0"},
-		{name: "host follows --host", args: []string{"--host", "0.0.0.0"}, port: 5655, host: "0.0.0.0"},
-		{name: "disabled", args: []string{"--pg-wire-port", "-1"}, port: -1, host: "127.0.0.1"},
-		{name: "invalid", args: []string{"--pg-wire-port", "0"}, port: 0, host: "127.0.0.1", wantErr: true},
+		{name: "default", args: nil, addrs: []string{"tcp://127.0.0.1:5655"}},
+		{name: "custom", args: []string{"--pg-wire-port", "25655", "--pg-wire-listen-host", "0.0.0.0"}, addrs: []string{"tcp://0.0.0.0:25655"}},
+		{name: "host follows --host", args: []string{"--host", "0.0.0.0"}, addrs: []string{"tcp://0.0.0.0:5655"}},
+		{name: "listen port", args: []string{"--pg-wire-listen-port", "25655"}, addrs: []string{"tcp://127.0.0.1:25655"}},
+		{name: "disabled", args: []string{"--pg-wire-port", "-1"}, addrs: nil},
+		{name: "invalid", args: []string{"--pg-wire-port", "0"}, addrs: []string{"tcp://127.0.0.1:0"}, wantErr: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			args := append([]string{"neo", "serve"}, tc.args...)
 			_, config, err := loadServerConfiguration(args, "edge", false, serverBootOptions{pname: "neo-test"}, nil)
 			require.NoError(t, err)
-			require.Equal(t, tc.port, config.PgWire.Port)
-			require.Equal(t, tc.host, config.PgWire.ListenHost)
-			require.Equal(t, tc.port != -1, config.PgWire.enabled())
+			require.Equal(t, tc.addrs, config.PgWire.listeners())
+			require.Equal(t, len(tc.addrs) > 0, config.PgWire.enabled())
 			if tc.wantErr {
 				require.Error(t, config.PgWire.validate())
 			} else {
 				require.NoError(t, config.PgWire.validate())
 			}
 		})
+	}
+}
+
+func TestPgWireListenerValidation(t *testing.T) {
+	tests := []struct {
+		listeners []string
+		enabled   bool
+		wantErr   bool
+	}{
+		{listeners: nil, enabled: false},
+		{listeners: []string{"", " "}, enabled: false},
+		{listeners: []string{"tcp://127.0.0.1:-1", "unix:///tmp/.s.PGSQL.5655"}, enabled: true},
+		{listeners: []string{"tcp://127.0.0.1:5655", "tcp://[::1]:5655"}, enabled: true},
+		{listeners: []string{"tcp://127.0.0.1:65536"}, enabled: true, wantErr: true},
+		{listeners: []string{"tcp://127.0.0.1"}, enabled: true, wantErr: true},
+		{listeners: []string{"unix://"}, enabled: true, wantErr: true},
+		{listeners: []string{"http://127.0.0.1:5655"}, enabled: true, wantErr: true},
+	}
+	for _, tc := range tests {
+		c := defaultPgWireConfig()
+		c.Listeners = tc.listeners
+		require.Equal(t, tc.enabled, c.enabled(), "%v", tc.listeners)
+		if tc.wantErr {
+			require.Error(t, c.validate(), "%v", tc.listeners)
+		} else {
+			require.NoError(t, c.validate(), "%v", tc.listeners)
+		}
 	}
 }
 
@@ -49,12 +75,14 @@ func TestPgWireLimitConfig(t *testing.T) {
 		maxConns int
 		idle     time.Duration
 		idleTx   time.Duration
+		write    time.Duration
 		wantErr  bool
 	}{
-		{name: "defaults", maxConns: 100},
-		{name: "custom", args: []string{"--pg-wire-max-conns", "20", "--pg-wire-idle-timeout", "10m", "--pg-wire-idle-in-tx-timeout", "30s"},
+		{name: "defaults", maxConns: 100, write: 5 * time.Minute},
+		{name: "custom", args: []string{"--pg-wire-max-conns", "20", "--pg-wire-idle-timeout", "10m", "--pg-wire-idle-in-tx-timeout", "30s", "--pg-wire-write-timeout", "0"},
 			maxConns: 20, idle: 10 * time.Minute, idleTx: 30 * time.Second},
-		{name: "negative", args: []string{"--pg-wire-idle-in-tx-timeout", "-1s"}, maxConns: 100, idleTx: -time.Second, wantErr: true},
+		{name: "negative", args: []string{"--pg-wire-idle-in-tx-timeout", "-1s"}, maxConns: 100, idleTx: -time.Second, write: 5 * time.Minute, wantErr: true},
+		{name: "negative write", args: []string{"--pg-wire-write-timeout", "-1s"}, maxConns: 100, write: -time.Second, wantErr: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -64,6 +92,7 @@ func TestPgWireLimitConfig(t *testing.T) {
 			require.Equal(t, tc.maxConns, config.PgWire.MaxConns)
 			require.Equal(t, tc.idle, config.PgWire.IdleTimeout)
 			require.Equal(t, tc.idleTx, config.PgWire.IdleInTxTimeout)
+			require.Equal(t, tc.write, config.PgWire.WriteTimeout)
 			if tc.wantErr {
 				require.Error(t, config.PgWire.validate())
 			} else {
@@ -76,8 +105,7 @@ func TestPgWireLimitConfig(t *testing.T) {
 func TestPgWireDefaultsWithoutConfigBlock(t *testing.T) {
 	// Configuration files written by older versions have no PgWire block.
 	conf := NewConfig()
-	require.Equal(t, 5655, conf.PgWire.Port)
-	require.Equal(t, "127.0.0.1", conf.PgWire.ListenHost)
+	require.Equal(t, []string{"tcp://127.0.0.1:5655"}, conf.PgWire.listeners())
 	require.NoError(t, conf.PgWire.validate())
 }
 

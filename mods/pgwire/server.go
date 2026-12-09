@@ -47,6 +47,10 @@ type Config struct {
 	// ShutdownGrace is how long Stop lets running statements finish before
 	// it closes the remaining connections.
 	ShutdownGrace time.Duration
+	// WriteTimeout bounds a single write to the client, so that a client
+	// that stops reading results cannot hold its session forever; zero
+	// disables it.
+	WriteTimeout time.Duration
 }
 
 var defaultDatabases = []string{"machbase", "machbasedb"}
@@ -57,7 +61,7 @@ type Server struct {
 	log logging.Log
 
 	mu       sync.Mutex
-	ln       net.Listener
+	lns      []net.Listener
 	sessions map[*session]struct{}
 	closed   bool
 	wg       sync.WaitGroup
@@ -95,31 +99,29 @@ func New(cfg Config) (*Server, error) {
 	}, nil
 }
 
-// Start serves ln in the background until Stop is called.
+// Start serves ln in the background until Stop is called. It may be called
+// once per listener to serve several addresses.
 func (s *Server) Start(ln net.Listener) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return errors.New("pgwire: server is closed")
 	}
-	if s.ln != nil {
-		return errors.New("pgwire: server is already started")
-	}
-	s.ln = ln
+	s.lns = append(s.lns, ln)
 	s.wg.Add(1)
 	go s.acceptLoop(ln)
 	s.log.Infof("PgWire listener started on %s", ln.Addr().String())
 	return nil
 }
 
-// Addr returns the listening address, or nil before Start.
+// Addr returns the address of the first listener, or nil before Start.
 func (s *Server) Addr() net.Addr {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ln == nil {
+	if len(s.lns) == 0 {
 		return nil
 	}
-	return s.ln.Addr()
+	return s.lns[0].Addr()
 }
 
 // Stop closes the listener and ends all sessions. Idle sessions receive
@@ -132,8 +134,8 @@ func (s *Server) Stop() {
 		return
 	}
 	s.closed = true
-	if s.ln != nil {
-		s.ln.Close()
+	for _, ln := range s.lns {
+		ln.Close()
 	}
 	for sess := range s.sessions {
 		sess.requestStop()

@@ -736,10 +736,9 @@ func (s *Server) preparePorts() error {
 			s.AddServicePort("shell", addr)
 		}
 		// port-check PostgreSQL wire
-		if s.PgWire.enabled() {
-			addr := s.PgWire.address()
+		for _, addr := range s.PgWire.listeners() {
 			if err := s.checkListenPort(addr); err != nil {
-				return fmt.Errorf("PG wire port not available, %s", err.Error())
+				return fmt.Errorf("PgWire port not available, %s", err.Error())
 			}
 			s.AddServicePort("pgwire", addr)
 		}

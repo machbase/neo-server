@@ -20,12 +20,31 @@ and through neo-client / native APIs.
 | Flag | Default | Description |
 |---|---|---|
 | `--pg-wire-port` | `5655` | TCP port; `-1` disables the listener |
-| `--pg-wire-listen-host` | `127.0.0.1` | Listen address |
+| `--pg-wire-listen-host` | `--host` (`127.0.0.1`) | Listen address |
+| `--pg-wire-listen-port` | `--pg-wire-port` | Listen port (overrides `--pg-wire-port`) |
 | `--pg-wire-max-conns` | `100` | Max concurrent sessions (`53300` when exceeded) |
 | `--pg-wire-idle-timeout` | `0` | Ends sessions idle outside a transaction (`57P05`); `0` disables |
 | `--pg-wire-idle-in-tx-timeout` | `0` | Ends sessions idle inside a transaction (`25P03`); `0` disables |
+| `--pg-wire-write-timeout` | `5m` | Ends a session whose client stops reading results for this long; `0` disables |
 
-HCL (`Server.PgWire` block) additionally accepts:
+HCL (`PgWire` block) lists the addresses in `Listeners`, like the `Shell`,
+`Http`, and `Mqtt` blocks. The flags above build the default entry:
+
+```hcl
+PgWire = {
+    Listeners = [
+        "tcp://${VARS_PG_WIRE_LISTEN_HOST}:${VARS_PG_WIRE_LISTEN_PORT}",
+        "unix:///tmp/.s.PGSQL.5655",   // optional; psql -h /tmp -p 5655
+    ]
+}
+```
+
+`tcp://host:port` and `unix:///path` are accepted. A `tcp` entry with port
+`-1` is skipped, and an empty list disables the listener. Unix socket clients
+are treated as local (cleartext passwords allowed without TLS). PostgreSQL
+clients look for the socket file `.s.PGSQL.<port>` in the given directory.
+
+The `PgWire` block additionally accepts:
 
 - `AllowInsecureRemote` (bool): allow cleartext passwords from non-loopback
   clients without TLS. By default remote clients must use TLS (`sslmode=require`).
@@ -52,9 +71,14 @@ TLS uses the server certificate of machbase-neo. Only protocol 3.0 is supported.
   result column name. Only these exact PostgreSQL forms are intercepted;
   Machbase native functions such as `CURRENT_USER()` (returns `SYS`) and
   `DATABASE()` are passed to the engine unchanged, also inside larger queries.
-- `statement_timeout`, `lock_timeout`, and `idle_in_transaction_session_timeout`
-  accept only zero (`0`, `0ms`, `0s`, ...), at startup, in `SET`, and in
-  `RESET`; `SHOW` returns `0`. Nonzero values fail with `0A000`.
+- `statement_timeout` is supported (startup parameter, `SET`, `RESET`,
+  `SHOW`). A bare number is milliseconds; units `us`, `ms`, `s`, `min`, `h`,
+  `d` are accepted. A statement (including COPY) running longer is canceled
+  with `57014` "canceling statement due to statement timeout"; the session
+  stays usable.
+- `lock_timeout` and `idle_in_transaction_session_timeout` accept only zero
+  (`0`, `0ms`, `0s`, ...); nonzero values fail with `0A000`. Use
+  `--pg-wire-idle-in-tx-timeout` for the server-wide idle-in-transaction limit.
 - A simple query with several statements is rejected with `0A000`, unless
   every statement is a session control statement handled by the listener
   (`SET`, `RESET`, `SHOW`, `BEGIN`/`COMMIT`, `CLOSE ALL`, `UNLISTEN`,
@@ -74,16 +98,26 @@ TLS uses the server certificate of machbase-neo. Only protocol 3.0 is supported.
 ## Transactions
 
 `BEGIN` / `COMMIT` / `ROLLBACK` are forwarded to the Machbase engine, so the
-result follows Machbase transaction semantics: transactions are effective only
-for LOG tables, and writes to TAG / LOOKUP / VOLATILE tables inside a
-transaction block fail with the engine error (2388). The listener tracks the
+result follows Machbase transaction semantics: transactions are effective for
+TRANSACTION tables (`CREATE TABLE`); writes to LOG tables inside a transaction
+block fail with "LOG writes require auto-commit" (2387), and writes to TAG /
+LOOKUP / VOLATILE tables fail with 2388. The listener tracks the
 PostgreSQL transaction status (idle / in transaction / failed): after an error
 further statements fail with `25P02`, and `COMMIT` of a failed transaction
 rolls back. `SAVEPOINT` / `RELEASE` are accepted;
 `ROLLBACK TO SAVEPOINT` fails with `0A000` once a statement that may modify
 data ran after the savepoint. Cursors without `HOLD` are closed at transaction
-end. Prefer autocommit mode (`isolation_level="AUTOCOMMIT"` in SQLAlchemy,
+end.
+
+In autocommit mode every `INSERT` into a TRANSACTION table commits on its own,
+which limits row-by-row loading to about 1.6k rows/s; wrap batches in
+`BEGIN ... COMMIT` (about 24k rows/s) or use `COPY`. For LOG tables use
+autocommit mode (`isolation_level="AUTOCOMMIT"` in SQLAlchemy,
 `autocommit=True` in psycopg, `setAutoCommit(true)` in JDBC).
+
+DDL (`CREATE` / `DROP` / `ALTER`) inside a transaction block is run outside
+the transaction (the listener ends the engine transaction, runs the DDL, and
+starts a new one) and a NOTICE `01000` reports it; DDL is never rolled back.
 
 ## Cursors and streaming
 
@@ -136,8 +170,19 @@ for chunk in pd.read_sql("select * from example",
                          engine.connect().execution_options(stream_results=True),
                          chunksize=50_000):
     ...
-df.to_sql("example", engine, if_exists="append", index=False)  # existing table only
+df.to_sql("example", engine, if_exists="append", index=False)
 ```
+
+`to_sql` can also create the table (`if_exists="fail"` / `"replace"`). The
+`CREATE TABLE` it emits creates a Machbase TRANSACTION table; the listener
+rewrites the PostgreSQL column types: `BIGINT` → `LONG`, `SMALLINT` → `SHORT`,
+`REAL` → `FLOAT`, `DOUBLE PRECISION` / `FLOAT(p>24)` → `DOUBLE`,
+`TIMESTAMP [WITH|WITHOUT TIME ZONE]` → `DATETIME`; `TEXT`, `VARCHAR(n)`,
+`INTEGER` are native. Types without a Machbase equivalent (`BOOLEAN`, `DATE`,
+`TIME`, `BYTEA`, ...) are not rewritten and the engine rejects the DDL, so
+convert such columns before writing. Pass `index=False`: the default index
+column is named `index`, a Machbase reserved word. Create LOG or TAG tables
+with Machbase DDL first and use `if_exists="append"`.
 
 ## COPY (bulk load and export)
 
@@ -200,8 +245,14 @@ as `pg_type`, `pg_class`, `pg_namespace` right after `FROM` / `JOIN`, also in
 subqueries) returns an empty result instead of a syntax error. The column names
 follow the select list and all columns are `text`. This lets GUI database
 tools connect and get past their type, extension, and role lookups, but their
-schema browser shows no tables: `pg_catalog` / `information_schema` are not
-emulated.
+schema browser shows no tables: `pg_catalog` is not emulated.
+
+`information_schema.tables` and `information_schema.columns` are answered
+from Machbase metadata for single-table queries (`SELECT` list of columns or
+`*`, optional alias, `quote_ident(col)`, `WHERE` with `AND`-combined `=`,
+`<>`, `LIKE`, `IN (...)` on literals or parameters, `LIMIT`). This is what
+the Grafana query builder and many ORMs use to list tables and columns.
+Joins and other forms still return an empty result.
 
 Metadata queries of the following clients are recognized and answered from
 Machbase metadata (verified with pgJDBC 42.7.8 and psql 14):
@@ -259,7 +310,7 @@ ORDER BY time
 
 `$__unixEpochNanoFrom()` / `$__unixEpochNanoTo()` work in `BETWEEN`, and
 `DATE_TRUNC('minute', time, 10)` aggregates into intervals. The visual query
-builder lists no tables because it reads `information_schema`.
+builder lists tables and columns through `information_schema`.
 
 The Npgsql and Grafana checks run as Docker tests (`TestDockerNpgsql`,
 `TestDockerGrafana`) where Docker is available.
@@ -277,36 +328,61 @@ The Npgsql and Grafana checks run as Docker tests (`TestDockerNpgsql`,
 
 ## Performance (reference, local)
 
-Measured once on a local machine against a real engine; treat the numbers as
-relative, not as guarantees.
+Measured on one local machine (macOS, Apple silicon) against a real engine,
+server and clients on the same host. Treat the numbers as relative, not as
+guarantees; repeated runs vary by about ±10% (LOG table COPY varies more).
+Table: `(name varchar(40), time datetime, value double)`.
 
 ### Query (read)
 
-Time to fetch all rows of a 1M-row `SELECT` result. "neo-client (direct)" is the
-baseline without the PostgreSQL protocol layer.
+Fetching all rows of a 1M-row `SELECT` (best of 3). "neo-client (direct)" is
+the baseline without the PostgreSQL protocol layer.
 
-| Client | Time |
-|---|---|
-| neo-client (direct) | 0.31–0.46 s |
-| pgx binary format | 0.49–0.56 s |
-| pgx text format | 0.70 s |
-| psycopg binary | 0.80 s |
-| psycopg text | 1.03 s |
-| pandas `read_sql` | 1.94 s |
+| Client | Time | Rows/s |
+|---|---|---|
+| neo-client (direct, machnet) | 0.62 s | 1.62M |
+| pgx binary format | 0.78 s | 1.28M |
+| pgx text format (simple protocol) | 0.94 s | 1.06M |
+| psycopg 3 binary | 1.00 s | 1.0M |
+| node-postgres (text) | 1.01 s | 990k |
+| pgJDBC `fetchSize=10000` | 1.14 s | 880k |
+| asyncpg `fetch` | 1.16 s | 860k |
+| pgJDBC (all rows) | 1.20 s | 830k |
+| psycopg 3 text | 1.23 s | 810k |
+| psycopg 3 server-side cursor (itersize 10k) | 1.30 s | 770k |
+| pandas `read_sql` (SQLAlchemy + psycopg) | 2.0 s | 490k |
 
 Server memory stays flat while streaming results.
 
 ### Loading (write)
 
-| Method | Data | Throughput |
-|---|---|---|
-| psycopg `executemany` (INSERT) | 1M rows | ~24k rows/s (42.2 s) |
-| pandas `to_sql` default (`executemany`) | 100k rows, 4 columns | ~14k rows/s |
-| pandas `to_sql` with COPY (`method=pg_copy` above) | 100k rows, 4 columns | ~180k rows/s (0.55 s) |
+100k rows per run. TRANSACTION = `CREATE TABLE`, LOG = `CREATE LOG TABLE`.
+`COPY FROM STDIN` is served by Machbase `APPEND`.
 
-`COPY FROM STDIN` is served by Machbase `APPEND`, so it is the recommended path
-for bulk loading over the PostgreSQL protocol. The neo-client append API itself
-was not part of this comparison.
+| Method | TRANSACTION table | LOG table |
+|---|---|---|
+| pgx `CopyFrom` (binary COPY) | 273k rows/s | 1.42M rows/s |
+| pgJDBC `CopyManager` (text COPY) | 242k rows/s | 710k rows/s |
+| psycopg 3 `cursor.copy()` | 273k rows/s | 120k–268k rows/s |
+| asyncpg `copy_records_to_table` | 269k rows/s | 229k rows/s |
+| pg-copy-streams (1000 rows per chunk) | 260k rows/s | 136k rows/s |
+| pandas `to_sql(method=pg_copy)` | 249k rows/s | 172k rows/s |
+| pgx `Batch` (INSERT) in `BEGIN` / autocommit | 24k rows/s | 27k rows/s |
+| psycopg 3 `executemany` in `BEGIN` / autocommit | 24k rows/s | 23k rows/s |
+| pgJDBC `executeBatch` in `BEGIN` / autocommit | 23k rows/s | 26k rows/s |
+| asyncpg `executemany` | 25k rows/s | 26k rows/s |
+| pandas `to_sql` default (`executemany`) | 22k rows/s | 25k rows/s (autocommit) |
+| node-postgres INSERT (one round trip per row) | 6.6k rows/s | 6.8k rows/s |
+| pgx `Batch` autocommit, TRANSACTION table | 1.6k rows/s (commit per row) | — |
+
+- `COPY` is 10–50x faster than `INSERT` over the PostgreSQL protocol and is the
+  recommended bulk path. Binary COPY on LOG tables comes closest to the native
+  append API.
+- `INSERT` throughput is bound by one engine execution per row (about 40 µs),
+  regardless of the driver; node-postgres waits for each result before it
+  sends the next query.
+- LOG tables need autocommit for `INSERT`; TRANSACTION tables need
+  `BEGIN ... COMMIT` around batches to avoid a commit per row.
 
 ## Limitations
 
@@ -315,6 +391,8 @@ was not part of this comparison.
   are not supported. GUI tools that read `pg_catalog` tables directly (DBeaver
   PostgreSQL connection, pgAdmin) show no tables.
 - A simple query with several non-control statements is rejected.
-- `to_sql` cannot create tables; create them with Machbase DDL first.
+- `to_sql` creates TRANSACTION tables only, and only with the column types
+  listed in [Client examples](#client-examples).
 - Machbase `APPEND` is exposed only through `COPY FROM STDIN`.
-- A client that stops reading results is only force-closed on server shutdown.
+- Grafana `$__timeFilter()` / `$__timeFrom()` produce RFC 3339 strings that the
+  engine does not parse; use the `$__unixEpochNano*` macros.

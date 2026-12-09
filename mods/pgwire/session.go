@@ -67,12 +67,18 @@ type session struct {
 	sid      uint64
 	execMu   sync.Mutex
 	running  bool
+	// stmtTimer cancels the running statement when statement_timeout
+	// expires; timedOut tells the error report that it did.
+	stmtTimer *time.Timer
+	stmtSeq   uint64
+	timedOut  atomic.Bool
 	// copying is set while COPY FROM STDIN reads data from the client; a
 	// cancel request then sets copyCanceled instead of cancelling on
 	// Machbase.
 	copying      atomic.Bool
 	copyCanceled atomic.Bool
 
+	wd      *deadlineWriter
 	typeMap *pgtype.Map
 	stmts   map[string]*prepStmt
 	portals map[string]*portal
@@ -80,6 +86,7 @@ type session struct {
 	tx         byte
 	savepoints []savepoint
 	writes     int // engine statements that may have modified data in the current tx
+	ddlWrites  int // writes counted for DDL run outside the engine tx (runDDLInTx)
 
 	// stopping is set by Server.Stop; the session ends with 57P01 when it
 	// next waits for a message.
@@ -259,7 +266,8 @@ func (s *session) startup() (bool, error) {
 		break
 	}
 
-	s.be = pgproto3.NewBackend(s.conn, s.conn)
+	s.wd = &deadlineWriter{conn: s.conn, timeout: s.srv.cfg.WriteTimeout}
+	s.be = pgproto3.NewBackend(s.conn, s.wd)
 	s.be.SetMaxBodyLen(s.srv.cfg.MaxMessageSize)
 
 	if code>>16 != 3 {
@@ -525,6 +533,10 @@ func (s *session) logError(perr *pgError) {
 }
 
 func (s *session) sendError(perr *pgError) {
+	if perr.Code == codeQueryCanceled && s.timedOut.Load() {
+		perr = &pgError{Severity: perr.Severity, Code: perr.Code,
+			Message: "canceling statement due to statement timeout"}
+	}
 	s.logError(perr)
 	s.be.Send(perr.response())
 }
@@ -558,7 +570,7 @@ func (s *session) serve() error {
 				return s.fatal(newFatal(codeProtocolViolation, "message is too large"))
 			}
 			if perr := s.readTimeoutError(err); perr != nil {
-				s.conn.SetWriteDeadline(time.Now().Add(time.Second))
+				s.wd.timeout = time.Second
 				return s.fatal(perr)
 			}
 			return err
@@ -744,6 +756,10 @@ func (s *session) execStatement(stmt string) *pgError {
 			return s.sendResult(res, nil)
 		}
 	}
+	if isDDL(toks) {
+		stmt = rewriteCreateTable(stmt, toks)
+		return s.runDDLInTx(func() *pgError { return s.execEngine(stmt, toks) })
+	}
 	return s.execEngine(stmt, toks)
 }
 
@@ -789,7 +805,7 @@ func (s *session) execControl(ctl control, sql string) (Result, string, *pgError
 		if perr := s.execEngineSilent("BEGIN"); perr != nil {
 			return nil, "", perr
 		}
-		s.tx, s.savepoints, s.writes = txActive, nil, 0
+		s.tx, s.savepoints, s.writes, s.ddlWrites = txActive, nil, 0, 0
 	case ctlCommit, ctlRollback:
 		if s.tx == txIdle {
 			s.sendNotice(codeNoActiveSQLTransaction, "there is no transaction in progress")
@@ -801,7 +817,7 @@ func (s *session) execControl(ctl control, sql string) (Result, string, *pgError
 			stmt, tag = "ROLLBACK", "ROLLBACK"
 		}
 		perr := s.execEngineSilent(stmt)
-		s.tx, s.savepoints, s.writes = txIdle, nil, 0
+		s.tx, s.savepoints, s.writes, s.ddlWrites = txIdle, nil, 0, 0
 		// Cursors without HOLD end with the transaction.
 		s.closePortals(false, true)
 		if perr != nil {
@@ -951,8 +967,10 @@ func (s *session) resetParam(name string) *pgError {
 		s.params.timeZone, s.params.loc = defaultTimeZone, time.UTC
 	case "extra_float_digits":
 		s.params.extraFloatDigits = "1"
+	case "statement_timeout":
+		s.params.statementTimeout = 0
 	case "client_encoding", "datestyle", "intervalstyle", "standard_conforming_strings",
-		"statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout":
+		"lock_timeout", "idle_in_transaction_session_timeout":
 	default:
 		return newError(codeFeatureNotSupported, "parameter %q is not supported", name)
 	}
@@ -1036,8 +1054,28 @@ func commandTag(toks []token) string {
 
 func (s *session) setRunning(v bool) {
 	s.execMu.Lock()
+	defer s.execMu.Unlock()
 	s.running = v
-	s.execMu.Unlock()
+	s.stmtSeq++
+	if s.stmtTimer != nil {
+		s.stmtTimer.Stop()
+		s.stmtTimer = nil
+	}
+	if v {
+		s.timedOut.Store(false)
+		if d := s.params.statementTimeout; d > 0 {
+			seq := s.stmtSeq
+			s.stmtTimer = time.AfterFunc(d, func() {
+				s.execMu.Lock()
+				defer s.execMu.Unlock()
+				if seq != s.stmtSeq || !s.running {
+					return
+				}
+				s.timedOut.Store(true)
+				s.cancelLocked()
+			})
+		}
+	}
 }
 
 // cancelRunning cancels the statement that the session is running, if any,
@@ -1046,6 +1084,10 @@ func (s *session) setRunning(v bool) {
 func (s *session) cancelRunning() {
 	s.execMu.Lock()
 	defer s.execMu.Unlock()
+	s.cancelLocked()
+}
+
+func (s *session) cancelLocked() {
 	if !s.running {
 		return
 	}
@@ -1071,4 +1113,17 @@ func (s *session) cancelRunning() {
 	}
 	res.Close()
 	s.srv.log.Debugf("session %d: cancel requested for Machbase session %d", s.pid, s.sid)
+}
+
+// deadlineWriter sets a write deadline before each write to the client.
+type deadlineWriter struct {
+	conn    net.Conn
+	timeout time.Duration
+}
+
+func (w *deadlineWriter) Write(p []byte) (int, error) {
+	if w.timeout > 0 {
+		w.conn.SetWriteDeadline(time.Now().Add(w.timeout))
+	}
+	return w.conn.Write(p)
 }

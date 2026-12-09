@@ -58,16 +58,17 @@ func matchAsyncpgTypes(q string) *catalogQuery {
 }
 
 // matchAsyncpgJit recognizes the jit query that asyncpg sends before the
-// type introspection. JIT does not exist, and asyncpg treats an undefined
-// parameter as "off".
+// type introspection. JIT does not exist, so it is reported as "off". An
+// error would abort the transaction block that the introspection runs in.
 func matchAsyncpgJit(q string) *catalogQuery {
 	if !strings.HasPrefix(q, "select current_setting ( jit ) as cur , set_config ( jit , off , false ) as new") {
 		return nil
 	}
+	cols := []Column{textColumn("cur"), textColumn("new")}
 	return &catalogQuery{
-		cols: []Column{textColumn("cur"), textColumn("new")},
+		cols: cols,
 		run: func(s *session, params []any) (Result, *pgError) {
-			return nil, newError(codeUndefinedObject, "unrecognized configuration parameter \"jit\"")
+			return newStaticResult(cols, []any{"off", "off"}), nil
 		},
 	}
 }

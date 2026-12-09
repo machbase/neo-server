@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/machbase/neo-client/v2/api"
@@ -182,8 +183,14 @@ func TestAsyncpgIntrospection(t *testing.T) {
 	conn := ts.mustConnect(t)
 	ctx := context.Background()
 
-	_, err := execSimple(conn, "SELECT current_setting('jit') AS cur, set_config('jit', 'off', false) AS new")
-	require.Equal(t, codeUndefinedObject, pgErrCode(err))
+	// The jit query must not fail: asyncpg may run it in a transaction block.
+	_, err := execSimple(conn, "begin")
+	require.NoError(t, err)
+	jit, err := execSimple(conn, "SELECT current_setting('jit') AS cur, set_config('jit', 'off', false) AS new")
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("off"), []byte("off")}, jit[0].Rows[0])
+	_, err = execSimple(conn, "commit")
+	require.NoError(t, err)
 
 	// The query captured from asyncpg 0.32 asks for the unspecified type.
 	b, err := os.ReadFile("testdata/meta/asyncpg_types.sql")
@@ -230,5 +237,52 @@ func TestAsyncpgIntrospection(t *testing.T) {
 	} {
 		toks := tokenize(q)
 		require.Nil(t, matchAsyncpgMogrify(toks), q)
+	}
+}
+
+func TestInformationSchema(t *testing.T) {
+	ts := startTestServer(t, nil)
+	conn := ts.mustConnect(t)
+	query := func(sql string, args ...[]byte) [][]string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		res := conn.ExecParams(ctx, sql, args, nil, nil, nil).Read()
+		require.NoError(t, res.Err, sql)
+		var out [][]string
+		for _, r := range res.Rows {
+			var row []string
+			for _, v := range r {
+				row = append(row, string(v))
+			}
+			out = append(out, row)
+		}
+		return out
+	}
+	// Grafana query builder: table list with a search_path subquery.
+	grafanaTables := `select quote_ident(table_name) as "table" from information_schema.tables
+	where quote_ident(table_schema) not in ('information_schema', 'pg_catalog', '_timescaledb_cache')
+	and table_type = 'BASE TABLE' and quote_ident(table_schema) IN (SELECT CASE WHEN trim(s[i]) = '"$user"' THEN user ELSE trim(s[i]) END
+	FROM generate_series(array_lower(string_to_array(current_setting('search_path'),','),1),array_upper(string_to_array(current_setting('search_path'),','),1)) as i,
+	string_to_array(current_setting('search_path'),',') s)`
+	require.Equal(t, [][]string{{"other"}, {"t"}}, query(grafanaTables))
+	require.Equal(t, [][]string{{"machbase", "public", "t", "BASE TABLE"}},
+		query("SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 't%' ORDER BY table_name"))
+	require.Empty(t, query("select table_name from information_schema.tables where table_schema = 'pg_catalog'"))
+	// Grafana query builder: column list.
+	require.Equal(t, [][]string{{"name", "character varying"}, {"time", "timestamp with time zone"}, {"value", "double precision"}},
+		query(`select quote_ident(column_name) as "column", data_type as "type" from information_schema.columns where quote_ident(table_name) = $1`, []byte("t")))
+	require.Equal(t, [][]string{{"name", "1", "NO", "40", "varchar"}, {"value", "3", "YES", "", "float8"}},
+		query("select c.column_name, c.ordinal_position, c.is_nullable, c.character_maximum_length, c.udt_name from information_schema.columns c where c.table_name = 't' and c.column_name in ('name', 'value') limit 5"))
+	// Only the columns of the matching table are read.
+	require.NotContains(t, strings.Join(ts.lastDB().history(), "\n"), "TABLE_ID = 20")
+
+	// Unsupported shapes keep the empty answer of system catalog queries.
+	for _, sql := range []string{
+		"select table_name from information_schema.columns where x = 1 order by 1",
+		"select count(*) from information_schema.tables",
+		"select t.table_name from information_schema.tables t join information_schema.columns c on c.table_name = t.table_name",
+	} {
+		require.Empty(t, query(sql), sql)
 	}
 }

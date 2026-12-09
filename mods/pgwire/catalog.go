@@ -160,6 +160,9 @@ func matchCatalog(toks []token) *catalogQuery {
 	if cq := matchMetadata(toks, q); cq != nil {
 		return cq
 	}
+	if cq := matchInfoSchema(toks); cq != nil {
+		return cq
+	}
 	return systemCatalogQuery(toks)
 }
 

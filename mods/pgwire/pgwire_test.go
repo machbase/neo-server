@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -546,8 +549,16 @@ func TestControlStatements(t *testing.T) {
 		require.NoError(t, err, sql)
 	}
 	require.Equal(t, "0", one("show statement_timeout"))
-	_, err = execSimple(conn, "SET statement_timeout = '5s'")
-	require.Equal(t, codeFeatureNotSupported, pgErrCode(err))
+	for in, want := range map[string]string{"'5s'": "5s", "1500": "1500ms", "'2min'": "2min", "'1h'": "1h"} {
+		_, err = execSimple(conn, "SET statement_timeout = "+in)
+		require.NoError(t, err, in)
+		require.Equal(t, want, one("show statement_timeout"))
+	}
+	_, err = execSimple(conn, "SET statement_timeout = 'abc'")
+	require.Equal(t, codeInvalidParameterValue, pgErrCode(err))
+	_, err = execSimple(conn, "RESET statement_timeout")
+	require.NoError(t, err)
+	require.Equal(t, "0", one("show statement_timeout"))
 	_, err = execSimple(conn, "SET lock_timeout = 'abc'")
 	require.Equal(t, codeFeatureNotSupported, pgErrCode(err))
 	_, err = execSimple(conn, "RESET ALL")
@@ -711,4 +722,39 @@ func TestUTF8Names(t *testing.T) {
 	for _, n := range []string{"LATIN1", "utf16", "", "SQL_ASCII"} {
 		require.False(t, isUTF8Name(n), n)
 	}
+}
+
+func TestMultipleListeners(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix domain socket path semantics differ on windows")
+	}
+	ts := startTestServer(t, nil)
+	// Keep the path short: unix socket paths are limited to about 104 bytes.
+	dir, err := os.MkdirTemp("", "pgw")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	uln, err := net.Listen("unix", filepath.Join(dir, ".s.PGSQL.5655"))
+	require.NoError(t, err)
+	require.NoError(t, ts.srv.Start(uln))
+	require.Equal(t, ts.addr, ts.srv.Addr().String())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, dsn := range []string{
+		"postgres://sys:manager@" + ts.addr + "/machbase?sslmode=disable",
+		"host=" + dir + " port=5655 user=sys password=manager dbname=machbase",
+	} {
+		conn, err := pgconn.Connect(ctx, dsn)
+		require.NoError(t, err, dsn)
+		rs, err := execSimple(conn, "select version()")
+		require.NoError(t, err)
+		require.Contains(t, string(rs[0].Rows[0][0]), "PostgreSQL 17.12")
+		conn.Close(context.Background())
+	}
+
+	ts.srv.Stop()
+	_, err = net.DialTimeout("tcp", ts.addr, time.Second)
+	require.Error(t, err)
+	_, err = net.DialTimeout("unix", filepath.Join(dir, ".s.PGSQL.5655"), time.Second)
+	require.Error(t, err)
 }

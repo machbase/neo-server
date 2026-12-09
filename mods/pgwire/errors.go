@@ -10,6 +10,7 @@ import (
 
 // SQLSTATE codes used by the listener.
 const (
+	codeWarning                 = "01000"
 	codeConnectionFailure       = "08006"
 	codeProtocolViolation       = "08P01"
 	codeFeatureNotSupported     = "0A000"

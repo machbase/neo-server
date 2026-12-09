@@ -28,6 +28,7 @@ type sessionParams struct {
 	timeZone         string
 	loc              *time.Location
 	extraFloatDigits string
+	statementTimeout time.Duration
 }
 
 func defaultSessionParams() sessionParams {
@@ -129,8 +130,16 @@ func (p *sessionParams) setParam(name, value string) (string, error) {
 				"standard_conforming_strings must be on")
 		}
 		return "", nil
-	case "statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout":
-		// Timeouts are not enforced; only the default (disabled) is accepted.
+	case "statement_timeout":
+		d, err := parsePgDuration(value)
+		if err != nil || d < 0 {
+			return "", newError(codeInvalidParameterValue,
+				"invalid value for parameter \"statement_timeout\": %q", value)
+		}
+		p.statementTimeout = d
+		return "", nil
+	case "lock_timeout", "idle_in_transaction_session_timeout":
+		// These timeouts are not enforced; only the default (disabled) is accepted.
 		if !isZeroDuration(value) {
 			return "", newError(codeFeatureNotSupported,
 				"parameter %q is not supported, only 0 (disabled) is accepted", strings.ToLower(name))
@@ -140,6 +149,46 @@ func (p *sessionParams) setParam(name, value string) (string, error) {
 		return "", newError(codeFeatureNotSupported,
 			"parameter %q is not supported", name)
 	}
+}
+
+// parsePgDuration parses a PG time parameter; a bare number is in
+// milliseconds, like statement_timeout.
+func parsePgDuration(value string) (time.Duration, error) {
+	v := strings.ToLower(strings.Trim(strings.TrimSpace(value), "'"))
+	unit := time.Millisecond
+	for _, u := range []struct {
+		suffix string
+		d      time.Duration
+	}{{"us", time.Microsecond}, {"ms", time.Millisecond}, {"min", time.Minute},
+		{"s", time.Second}, {"h", time.Hour}, {"d", 24 * time.Hour}} {
+		if n := strings.TrimSpace(strings.TrimSuffix(v, u.suffix)); n != v {
+			v, unit = n, u.d
+			break
+		}
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return 0, err
+	}
+	return time.Duration(f * float64(unit)), nil
+}
+
+// formatPgDuration formats d like SHOW statement_timeout does.
+func formatPgDuration(d time.Duration) string {
+	ms := d.Milliseconds()
+	switch {
+	case ms == 0:
+		return "0"
+	case ms%1000 != 0:
+		return strconv.FormatInt(ms, 10) + "ms"
+	case ms%60000 != 0:
+		return strconv.FormatInt(ms/1000, 10) + "s"
+	case ms%3600000 != 0:
+		return strconv.FormatInt(ms/60000, 10) + "min"
+	case ms%86400000 != 0:
+		return strconv.FormatInt(ms/3600000, 10) + "h"
+	}
+	return strconv.FormatInt(ms/86400000, 10) + "d"
 }
 
 // isZeroDuration reports whether value is a zero PG duration, e.g. "0",
@@ -197,7 +246,9 @@ func (s *session) paramValue(name string) (string, bool) {
 		return "on", true
 	case "extra_float_digits":
 		return s.params.extraFloatDigits, true
-	case "statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout":
+	case "statement_timeout":
+		return formatPgDuration(s.params.statementTimeout), true
+	case "lock_timeout", "idle_in_transaction_session_timeout":
 		return "0", true
 	case "transaction_isolation", "transaction isolation level", "default_transaction_isolation":
 		return "read committed", true

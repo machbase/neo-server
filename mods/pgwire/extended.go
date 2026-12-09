@@ -44,6 +44,7 @@ const (
 	stmtCatalog          // catalog query answered by the listener
 	stmtDeclare          // DECLARE CURSOR over an engine query
 	stmtCopy             // COPY FROM STDIN or TO STDOUT
+	stmtDDL              // schema statement without parameters (runDDLInTx)
 )
 
 // prepStmt is a statement created by a Parse message.
@@ -201,6 +202,10 @@ func (s *session) handleParse(m *pgproto3.Parse) *pgError {
 					return perr
 				}
 				st.paramOIDs = oids
+			} else if ph, perr := rewritePlaceholders(st.sql); perr == nil && ph.numParams == 0 && isDDL(st.toks) {
+				// DDL is executed at Execute time, outside an engine
+				// transaction if needed.
+				st.kind, st.sql = stmtDDL, rewriteCreateTable(st.sql, st.toks)
 			} else {
 				st.kind = stmtEngine
 				if perr := s.prepareEngine(st, st.sql); perr != nil {
@@ -537,6 +542,20 @@ func (s *session) startPortal(p *portal) *pgError {
 			return perr
 		}
 		finish(tag)
+	case stmtDDL:
+		return s.runDDLInTx(func() *pgError {
+			res, err := s.db.Exec(context.Background(), st.sql)
+			if err != nil {
+				if s.tx != txIdle {
+					s.writes++
+				}
+				return s.engineError(err)
+			}
+			tag := s.completionTag(res, st.toks)
+			res.Close()
+			finish(tag)
+			return nil
+		})
 	case stmtEngine, stmtDeclare:
 		var res Result
 		if st.cat != nil {

@@ -563,6 +563,53 @@ func TestCancelRequest(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestStatementTimeout(t *testing.T) {
+	var canceled atomic.Int32
+	release := make(chan struct{}, 1)
+	ts := startTestServer(t, func(c *Config) {
+		orig := c.Connector
+		c.Connector = func(ctx context.Context, user, password string) (DBConn, error) {
+			db, err := orig(ctx, user, password)
+			if err != nil {
+				return nil, err
+			}
+			f := db.(*fakeDB)
+			f.sid = 7
+			f.exec = func(sql string) (Result, error) {
+				switch {
+				case sql == "select slow":
+					select {
+					case <-release:
+						return nil, &DBError{Code: machbaseQueryCanceledCode, Message: "Query is canceled."}
+					case <-time.After(5 * time.Second):
+						return &fakeResult{kind: "other"}, nil
+					}
+				case strings.HasPrefix(sql, "ALTER SYSTEM CANCEL SESSION"):
+					canceled.Add(1)
+					release <- struct{}{}
+					return &fakeResult{kind: "other"}, nil
+				}
+				return defaultExec(sql)
+			}
+			return f, nil
+		}
+	})
+	conn := ts.mustConnect(t)
+	_, err := execSimple(conn, "SET statement_timeout = 100")
+	require.NoError(t, err)
+	start := time.Now()
+	_, err = execSimple(conn, "select slow")
+	require.Equal(t, codeQueryCanceled, pgErrCode(err))
+	require.Contains(t, err.Error(), "statement timeout")
+	require.Less(t, time.Since(start), 3*time.Second)
+	require.Equal(t, int32(1), canceled.Load())
+	// A fast statement is not canceled by a stale timer.
+	_, err = execSimple(conn, "select * from t")
+	require.NoError(t, err)
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, int32(1), canceled.Load())
+}
+
 func TestRewritePlaceholders(t *testing.T) {
 	tests := []struct {
 		in        string
@@ -1015,7 +1062,7 @@ func TestParseCursorStatements(t *testing.T) {
 	require.Equal(t, ctlNone, s.parseControl(tokenize("DECLARE c CURSOR")).kind)
 }
 
-func TestDDLInTransactionError(t *testing.T) {
+func TestDDLInTransaction(t *testing.T) {
 	ts := startTestServer(t, func(c *Config) {
 		orig := c.Connector
 		c.Connector = func(ctx context.Context, user, password string) (DBConn, error) {
@@ -1024,20 +1071,74 @@ func TestDDLInTransactionError(t *testing.T) {
 				return nil, err
 			}
 			f := db.(*fakeDB)
+			inTx := false
 			f.exec = func(sql string) (Result, error) {
-				if sql == "create table x (id int)" {
-					return nil, &DBError{Code: machbaseNotSupportedInTxCode, Message: "This statement is not supported."}
+				switch {
+				case sql == "BEGIN":
+					inTx = true
+				case sql == "COMMIT" || sql == "ROLLBACK":
+					inTx = false
+				case strings.HasPrefix(sql, "create ") || strings.HasPrefix(sql, "drop "):
+					if inTx {
+						return nil, &DBError{Code: machbaseNotSupportedInTxCode, Message: "This statement is not supported."}
+					}
+					if strings.Contains(sql, "boolean") {
+						return nil, &DBError{Code: 2041, Message: "Invalid column type: (BOOLEAN)."}
+					}
+					return &fakeResult{kind: "other"}, nil
 				}
 				return defaultExec(sql)
 			}
 			return f, nil
 		}
 	})
-	conn := ts.mustConnect(t)
-	_, err := execSimple(conn, "create table x (id int)")
-	require.Equal(t, codeInternalError, pgErrCode(err))
+	ctx := context.Background()
+	var notices []string
+	cfg := ts.connConfig(t)
+	cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) { notices = append(notices, n.Message) }
+	conn, err := pgconn.ConnectConfig(ctx, cfg)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	db := ts.lastDB()
+
+	// Simple query: DDL before any write runs outside the engine tx.
 	_, err = execSimple(conn, "BEGIN")
 	require.NoError(t, err)
-	_, err = execSimple(conn, "create table x (id int)")
+	n := len(db.history())
+	_, err = execSimple(conn, "drop table x")
+	require.NoError(t, err)
+	res, err := execSimple(conn, "create table x (id bigint, v double precision, ts timestamp without time zone)")
+	require.NoError(t, err)
+	require.Equal(t, "CREATE TABLE", res[0].CommandTag.String())
+	require.Equal(t, []string{"ROLLBACK", "drop table x", "BEGIN",
+		"ROLLBACK", "create table x (id LONG, v DOUBLE, ts DATETIME)", "BEGIN"}, db.history()[n:])
+	require.Len(t, notices, 2)
+	require.Contains(t, notices[0], "not transactional")
+
+	// After a write, DDL is rejected because the write would be lost.
+	_, err = execSimple(conn, "insert into t values('a', 1)")
+	require.NoError(t, err)
+	_, err = execSimple(conn, "create table y (id int)")
 	require.Equal(t, codeActiveSQLTransaction, pgErrCode(err))
+	_, err = execSimple(conn, "ROLLBACK")
+	require.NoError(t, err)
+
+	// Extended protocol: DDL is executed at Execute time, not prepared.
+	_, err = execSimple(conn, "BEGIN")
+	require.NoError(t, err)
+	r := conn.ExecParams(ctx, "create table z (a real, b float(53), c smallint)", nil, nil, nil, nil).Read()
+	require.NoError(t, r.Err)
+	require.Equal(t, "CREATE TABLE", r.CommandTag.String())
+	require.Contains(t, db.history(), "create table z (a FLOAT, b DOUBLE, c SHORT)")
+	// Unsupported types reach Machbase unchanged and fail.
+	r = conn.ExecParams(ctx, "create table b (flag boolean)", nil, nil, nil, nil).Read()
+	require.ErrorContains(t, r.Err, "BOOLEAN")
+	_, err = execSimple(conn, "ROLLBACK")
+	require.NoError(t, err)
+
+	// Outside a transaction, DDL runs directly.
+	n = len(db.history())
+	_, err = execSimple(conn, "create table w (id int)")
+	require.NoError(t, err)
+	require.Equal(t, []string{"create table w (id int)"}, db.history()[n:])
 }

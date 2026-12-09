@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/machbase/neo-client/v2/api"
 	"github.com/stretchr/testify/require"
 )
 
@@ -361,4 +362,36 @@ func TestStats(t *testing.T) {
 
 	c.send(t, &pgproto3.Terminate{})
 	waitFor(t, func() bool { return ts.srv.Stats().ActiveSessions == 1 })
+}
+
+func TestWriteTimeout(t *testing.T) {
+	ts := startTestServer(t, func(c *Config) {
+		c.WriteTimeout = 200 * time.Millisecond
+		orig := c.Connector
+		c.Connector = func(ctx context.Context, user, password string) (DBConn, error) {
+			db, err := orig(ctx, user, password)
+			if err != nil {
+				return nil, err
+			}
+			f := db.(*fakeDB)
+			f.exec = func(sql string) (Result, error) {
+				if sql == "select big" {
+					row := []any{strings.Repeat("x", 4096)}
+					rows := make([][]any, 20000)
+					for i := range rows {
+						rows[i] = row
+					}
+					return &fakeResult{kind: "select", cols: []Column{{Name: "V", Type: api.SqlTypeString, Size: 4096}}, rows: rows}, nil
+				}
+				return defaultExec(sql)
+			}
+			return f, nil
+		}
+	})
+	c := ts.rawConnect(t)
+	// The client sends a query whose result does not fit the socket buffers
+	// and never reads it.
+	c.send(t, &pgproto3.Query{String: "select big"})
+	waitFor(t, func() bool { return ts.sessionCount() == 0 })
+	waitFor(t, ts.allDBs()[0].isClosed)
 }
