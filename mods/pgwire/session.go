@@ -60,6 +60,9 @@ type session struct {
 
 	pid    uint32
 	secret []byte
+	// rawConn is the accepted socket. Unlike conn, it is never replaced by
+	// the TLS upgrade, so Server.Stop may use it from another goroutine.
+	rawConn net.Conn
 
 	// password is kept to open the control connection that cancels a
 	// running statement (CancelRequest). sid is the Machbase session id.
@@ -101,6 +104,7 @@ func newSession(srv *Server, conn net.Conn) *session {
 	return &session{
 		srv:     srv,
 		conn:    conn,
+		rawConn: conn,
 		params:  defaultSessionParams(),
 		tx:      txIdle,
 		typeMap: pgtype.NewMap(),
@@ -111,14 +115,14 @@ func newSession(srv *Server, conn net.Conn) *session {
 
 // shutdown closes the client connection. It is safe to call concurrently.
 func (s *session) shutdown() {
-	s.closeOnce.Do(func() { s.conn.Close() })
+	s.closeOnce.Do(func() { s.rawConn.Close() })
 }
 
 // requestStop asks the session to end. A blocked read is interrupted at
 // once; a running statement is not.
 func (s *session) requestStop() {
 	s.stopping.Store(true)
-	s.conn.SetReadDeadline(time.Now())
+	s.rawConn.SetReadDeadline(time.Now())
 }
 
 // armReadDeadline sets the read deadline for the next message and reports
@@ -268,7 +272,9 @@ func (s *session) startup() (bool, error) {
 
 	s.wd = &deadlineWriter{conn: s.conn, timeout: s.srv.cfg.WriteTimeout}
 	s.be = pgproto3.NewBackend(s.conn, s.wd)
-	s.be.SetMaxBodyLen(s.srv.cfg.MaxMessageSize)
+	// Until the client is authenticated, only a small password message is
+	// expected; a large length must not make the server allocate memory.
+	s.be.SetMaxBodyLen(maxStartupPacketLen)
 
 	if code>>16 != 3 {
 		return false, s.fatal(newFatal(codeFeatureNotSupported,
@@ -337,6 +343,7 @@ func (s *session) startup() (bool, error) {
 		return false, s.fatal(newFatal(codeConnectionFailure, "could not connect to Machbase: %v", err))
 	}
 	s.db = db
+	s.be.SetMaxBodyLen(s.srv.cfg.MaxMessageSize)
 
 	pid, secret := newCancelKey()
 	s.srv.mu.Lock()

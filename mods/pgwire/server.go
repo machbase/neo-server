@@ -124,6 +124,10 @@ func (s *Server) Addr() net.Addr {
 	return s.lns[0].Addr()
 }
 
+// stopCancelWait bounds how long Stop waits for sessions after it has
+// canceled their statements at the end of ShutdownGrace.
+var stopCancelWait = cancelTimeout
+
 // Stop closes the listener and ends all sessions. Idle sessions receive
 // FATAL 57P01 at once; a running statement may finish within ShutdownGrace,
 // after which it is canceled and the remaining connections are closed.
@@ -156,11 +160,22 @@ func (s *Server) Stop() {
 		n := len(s.sessions)
 		for sess := range s.sessions {
 			sess.shutdown()
-			go sess.cancelRunning()
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				sess.cancelRunning()
+			}()
 		}
 		s.mu.Unlock()
 		s.log.Infof("PgWire listener closing %d session(s) after the shutdown grace period", n)
-		<-done
+		// A statement blocked in Machbase is not released by closing the
+		// client socket; do not let it hold up the server shutdown.
+		select {
+		case <-done:
+		case <-time.After(stopCancelWait):
+			s.log.Warnf("PgWire listener stopped with session(s) still running in Machbase")
+			return
+		}
 	}
 	s.log.Info("PgWire listener stopped")
 }

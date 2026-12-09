@@ -192,6 +192,52 @@ func TestStopCancelsLongStatement(t *testing.T) {
 	}
 }
 
+// Stop returns even when a statement cannot be canceled.
+func TestStopWithStuckStatement(t *testing.T) {
+	defer func(d time.Duration) { stopCancelWait = d }(stopCancelWait)
+	stopCancelWait = 200 * time.Millisecond
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	ts := startTestServer(t, func(c *Config) {
+		c.ShutdownGrace = 100 * time.Millisecond
+		orig := c.Connector
+		c.Connector = func(ctx context.Context, user, password string) (DBConn, error) {
+			db, err := orig(ctx, user, password)
+			if err != nil {
+				return nil, err
+			}
+			f := db.(*fakeDB)
+			f.sid = 7
+			f.exec = func(sql string) (Result, error) {
+				switch {
+				case sql == "select stuck":
+					close(entered)
+					<-release
+					return &fakeResult{kind: "other"}, nil
+				case strings.HasPrefix(sql, "ALTER SYSTEM CANCEL SESSION"):
+					return nil, &DBError{Code: 1, Message: "cancel failed"}
+				}
+				return defaultExec(sql)
+			}
+			return f, nil
+		}
+	})
+	c := ts.rawConnect(t)
+	c.send(t, &pgproto3.Query{String: "select stuck"})
+	<-entered
+	done := make(chan struct{})
+	go func() {
+		ts.srv.Stop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return")
+	}
+}
+
 func TestOversizedMessage(t *testing.T) {
 	ts := startTestServer(t, func(c *Config) { c.MaxMessageSize = 1024 })
 	c := ts.rawConnect(t)
@@ -203,6 +249,34 @@ func TestOversizedMessage(t *testing.T) {
 	_, err := c.conn.Write([]byte{'Q', 0x7f, 0xff, 0xff, 0xff})
 	require.NoError(t, err)
 	c.expectFatal(t, codeProtocolViolation)
+}
+
+// A password message larger than a startup packet is rejected before it is
+// read, even when it is within MaxMessageSize.
+func TestOversizedPasswordMessage(t *testing.T) {
+	ts := startTestServer(t, nil)
+	conn, err := net.Dial("tcp", ts.addr)
+	require.NoError(t, err)
+	defer conn.Close()
+	fe := pgproto3.NewFrontend(conn, conn)
+	fe.Send(&pgproto3.StartupMessage{
+		ProtocolVersion: pgproto3.ProtocolVersionNumber,
+		Parameters:      map[string]string{"user": "sys"},
+	})
+	require.NoError(t, fe.Flush())
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	msg, err := fe.Receive()
+	require.NoError(t, err)
+	require.IsType(t, &pgproto3.AuthenticationCleartextPassword{}, msg)
+
+	_, err = conn.Write([]byte{'p', 0x00, 0x10, 0x00, 0x00})
+	require.NoError(t, err)
+	_, err = io.ReadAll(conn)
+	if err != nil {
+		var ne net.Error
+		require.False(t, errors.As(err, &ne) && ne.Timeout(), err)
+	}
+	waitFor(t, func() bool { return ts.sessionCount() == 0 })
 }
 
 func TestOversizedStartupPacket(t *testing.T) {
