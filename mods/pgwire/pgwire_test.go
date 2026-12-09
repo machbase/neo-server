@@ -181,14 +181,20 @@ func (d *fakeDB) history() []string {
 
 var testColumnsCols = []Column{{Name: "NAME", Type: api.SqlTypeString, Size: 40}, {Name: "TYPE", Type: api.SqlTypeInt32},
 	{Name: "LENGTH", Type: api.SqlTypeInt64}, {Name: "PRECISION", Type: api.SqlTypeInt32}, {Name: "SCALE", Type: api.SqlTypeInt32},
-	{Name: "FLAG", Type: api.SqlTypeInt64}}
+	{Name: "FLAG", Type: api.SqlTypeInt64}, {Name: "ID", Type: api.SqlTypeInt64}}
 
 var testColumnsRows = [][]any{
-	{"NAME", int32(5), int64(40), int32(40), int32(0), int64(0x08000000)},
-	{"TIME", int32(6), int64(8), int32(0), int32(0), int64(0x01000000)},
-	{"VALUE", int32(20), int64(8), int32(0), int32(0), int64(0x02000000)},
-	{"_RID", int32(12), int64(8), int32(0), int32(0), int64(0)},
+	{"NAME", int32(5), int64(40), int32(40), int32(0), int64(0x08000000), int64(1)},
+	{"TIME", int32(6), int64(8), int32(0), int32(0), int64(0x01000000), int64(2)},
+	{"VALUE", int32(20), int64(8), int32(0), int32(0), int64(0x02000000), int64(3)},
+	{"_RID", int32(12), int64(8), int32(0), int32(0), int64(0), int64(4)},
 }
+
+var testIndexCols = []Column{{Name: "ID", Type: api.SqlTypeInt64}, {Name: "NAME", Type: api.SqlTypeString, Size: 40},
+	{Name: "TABLE_ID", Type: api.SqlTypeInt64}, {Name: "TYPE", Type: api.SqlTypeInt32}, {Name: "RDB_KIND", Type: api.SqlTypeString, Size: 16}}
+
+var testIndexColumnCols = []Column{{Name: "INDEX_ID", Type: api.SqlTypeInt64}, {Name: "COL_ID", Type: api.SqlTypeInt64},
+	{Name: "ORDINAL_POSITION", Type: api.SqlTypeInt32}}
 
 func defaultExec(sql string) (Result, error) {
 	switch strings.ToLower(sql) {
@@ -218,15 +224,19 @@ func defaultExec(sql string) (Result, error) {
 		return &fakeResult{kind: "select", cols: []Column{{Name: "NAME", Type: api.SqlTypeString, Size: 40}, {Name: "ID", Type: api.SqlTypeInt64},
 			{Name: "TYPE", Type: api.SqlTypeInt32}, {Name: "USER_ID", Type: api.SqlTypeInt32}},
 			rows: [][]any{{"T", int64(21), int32(6), int32(1)}, {"OTHER", int64(20), int32(0), int32(1)}, {"_T_META", int64(22), int32(1), int32(1)}}}, nil
-	case "select name, type, length, precision, scale, flag from m$sys_columns where table_id = 21 order by id":
+	case "select name, type, length, precision, scale, flag, id from m$sys_columns where table_id = 21 order by id":
 		return &fakeResult{kind: "select", cols: testColumnsCols, rows: testColumnsRows}, nil
-	case "select table_id, name, type, length, precision, scale, flag from m$sys_columns order by table_id, id":
+	case "select table_id, name, type, length, precision, scale, flag, id from m$sys_columns order by table_id, id":
 		cols := append([]Column{{Name: "TABLE_ID", Type: api.SqlTypeInt64}}, testColumnsCols...)
 		var rows [][]any
 		for _, r := range testColumnsRows {
 			rows = append(rows, append([]any{int64(21)}, r...))
 		}
 		return &fakeResult{kind: "select", cols: cols, rows: rows}, nil
+	case "select id, name, table_id, type, rdb_kind from m$sys_indexes":
+		return &fakeResult{kind: "select", cols: testIndexCols}, nil
+	case "select index_id, col_id, ordinal_position from m$sys_index_columns":
+		return &fakeResult{kind: "select", cols: testIndexColumnCols}, nil
 	case "delete from t":
 		return &fakeResult{kind: "delete", affected: 3}, nil
 	case "select * from nothing":

@@ -246,7 +246,7 @@ df.to_sql("example", engine, if_exists="append", index=False, method=pg_copy)
 The listener answers the catalog queries issued by drivers during bootstrap and
 by SQLAlchemy reflection (`has_table`, `get_table_names`, `get_columns`,
 `get_pk_constraint`, indexes, ...) from Machbase metadata (`M$SYS_TABLES`,
-`M$SYS_COLUMNS`, `M$SYS_USERS`).
+`M$SYS_COLUMNS`, `M$SYS_USERS`, `M$SYS_INDEXES`, `M$SYS_INDEX_COLUMNS`).
 
 Schemas: each Machbase user (table owner) is a schema named after the user in
 lower case (`sys`, `bob`, ...), next to `pg_catalog` and
@@ -258,7 +258,8 @@ metadata filters and `search_path`.
 
 Virtual `pg_catalog`: single `SELECT` statements over `pg_namespace`,
 `pg_class`, `pg_attribute`, `pg_type`, `pg_database`, `pg_settings`,
-`pg_description`, `pg_attrdef`, and `pg_depend` are evaluated by a small
+`pg_description`, `pg_attrdef`, `pg_depend`, `pg_index`, `pg_constraint`, and
+`pg_am` are evaluated by a small
 in-listener engine: `alias.*` and column select items, `JOIN` / `LEFT [OUTER]
 JOIN ... ON`, `WHERE` with `AND` / `OR` / `NOT`, comparisons, `IS [NOT] NULL`,
 `LIKE`, `IN (...)`, `::regclass` / `::regproc` casts, `$n` parameters,
@@ -269,6 +270,22 @@ the listener uses and their array types. `pg_description`, `pg_attrdef`, and
 `pg_depend` are empty: comments, defaults, and dependencies are not reported.
 Internal catalog types (`aclitem[]`, `xid`, `regproc`, `pg_node_tree`,
 `anyarray`) are returned as `text`.
+
+Indexes and keys: every Machbase index of a visible table is a `pg_class` row
+(`relkind = 'i'`, `relam` = btree, OID = index id) with a `pg_index` row
+(`indkey` etc. as space separated text). Primary keys (the `PRIMARY KEY` of a
+transaction, volatile, or lookup table, index name `__PK_IDX_<table>_<n>`)
+and `UNIQUE` indexes are also reported as `pg_constraint` rows (`contype`
+`p` / `u`, `conkey` as `int2[]`). `pg_get_indexdef(oid[, col, pretty])` and
+`pg_get_constraintdef(oid[, pretty])` return Machbase DDL such as
+`CREATE UNIQUE INDEX tx_u ON sys.tx (b, a)`, `CREATE KEYWORD INDEX lg_kw ON
+sys.lg (msg)`, or `PRIMARY KEY (id)`. `attnotnull` is true for `NOT NULL`
+columns, primary key columns, and the tag name column. Tag table indexes
+belong to an internal table and are not shown; a tag table has no
+constraint, because deleting a row by its tag name would delete every row
+of that tag. If the engine does not expose `M$SYS_INDEXES.RDB_KIND`, only
+the name based primary key detection is used; if index metadata cannot be
+read at all, no indexes are reported.
 
 Any other `SELECT` / `WITH` statement that reads a PostgreSQL system catalog
 (`pg_catalog.*`, `information_schema.*`, or a well-known unqualified name such
@@ -288,7 +305,8 @@ Metadata queries of the following clients are recognized and answered from
 Machbase metadata (verified with pgJDBC 42.7.8 and psql 14):
 
 - JDBC `DatabaseMetaData`: `getCatalogs`, `getSchemas`, `getTables`,
-  `getColumns`, `getPrimaryKeys` (the tag name column of a tag table),
+  `getColumns`, `getPrimaryKeys` (primary key columns, and the tag name
+  column of a tag table),
   `getImportedKeys` / `getExportedKeys` (always empty), `getBestRowIdentifier`,
   and `getTypeInfo`.
 - psql: `\dt [pattern]`, `\d name`, `\d+ name`, `\dn`, `\l`, and `\du`. The
@@ -298,10 +316,12 @@ DBeaver (26.3.0, PostgreSQL connection type with pgJDBC 42.7): the connect
 flow (settings, database, namespaces, type cache, SQL editor `search_path`)
 and the navigator queries for schemas, tables, and columns are answered by the
 virtual `pg_catalog`; data view (`SELECT * FROM sys.t`) and SQL editor
-statements run on the engine. Indexes, constraints, comments, and column
-defaults are shown empty. The queries were verified by replaying them with
-pgJDBC and by DBeaver's connect flow; tree browsing in the GUI was not
-checked manually. A "Generic" JDBC connection with the pgJDBC driver
+statements run on the engine. Indexes, primary key / unique constraints, and
+`NOT NULL` are shown from Machbase metadata; comments, column defaults, and
+foreign keys are shown empty. Verified in the DBeaver GUI: the navigator tree
+(database, schema, tables, columns with their types, table and schema level
+Indexes, Constraints), the table Data tab, and SQL editor queries. With the default "show system objects" setting off, only
+the user schemas are listed. A "Generic" JDBC connection with the pgJDBC driver
 (`jdbc:postgresql://host:5655/machbase`) also works through
 `DatabaseMetaData`.
 

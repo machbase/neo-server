@@ -159,6 +159,16 @@ func (te *textEncoder) encode(v any) ([]byte, error) {
 		return buf, nil
 	case int16:
 		return strconv.AppendInt(nil, int64(val), 10), nil
+	case []int16:
+		// int2[] of the virtual catalogs, e.g. pg_constraint.conkey.
+		buf := []byte{'{'}
+		for i, n := range val {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = strconv.AppendInt(buf, int64(n), 10)
+		}
+		return append(buf, '}'), nil
 	case int32:
 		return strconv.AppendInt(nil, int64(val), 10), nil
 	case int64:

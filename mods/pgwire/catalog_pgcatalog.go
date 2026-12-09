@@ -68,6 +68,20 @@ var vcatRelations = map[string][]vcol{
 		{"source", oidText}, {"min_val", oidText}, {"max_val", oidText}, {"enumvals", oidTextArray},
 		{"boot_val", oidText}, {"reset_val", oidText}, {"sourcefile", oidText}, {"sourceline", oidInt4},
 		{"pending_restart", oidBool}},
+	"pg_index": {{"indexrelid", oidOID}, {"indrelid", oidOID}, {"indnatts", oidInt2}, {"indnkeyatts", oidInt2},
+		{"indisunique", oidBool}, {"indnullsnotdistinct", oidBool}, {"indisprimary", oidBool},
+		{"indisexclusion", oidBool}, {"indimmediate", oidBool}, {"indisclustered", oidBool},
+		{"indisvalid", oidBool}, {"indcheckxmin", oidBool}, {"indisready", oidBool}, {"indislive", oidBool},
+		{"indisreplident", oidBool}, {"indkey", oidText}, {"indcollation", oidText}, {"indclass", oidText},
+		{"indoption", oidText}, {"indexprs", oidText}, {"indpred", oidText}},
+	"pg_constraint": {{"oid", oidOID}, {"conname", oidName}, {"connamespace", oidOID}, {"contype", oidChar},
+		{"condeferrable", oidBool}, {"condeferred", oidBool}, {"convalidated", oidBool}, {"conrelid", oidOID},
+		{"contypid", oidOID}, {"conindid", oidOID}, {"conparentid", oidOID}, {"confrelid", oidOID},
+		{"confupdtype", oidChar}, {"confdeltype", oidChar}, {"confmatchtype", oidChar}, {"conislocal", oidBool},
+		{"coninhcount", oidInt2}, {"connoinherit", oidBool}, {"conkey", oidInt2Array}, {"confkey", oidInt2Array},
+		{"conpfeqop", oidText}, {"conppeqop", oidText}, {"conffeqop", oidText}, {"confdelsetcols", oidInt2Array},
+		{"conexclop", oidText}, {"conbin", oidText}},
+	"pg_am": {{"oid", oidOID}, {"amname", oidName}, {"amhandler", oidText}, {"amtype", oidChar}},
 	// Relations without rows, for LEFT OUTER JOINs.
 	"pg_description": {{"objoid", oidOID}, {"classoid", oidOID}, {"objsubid", oidInt4}, {"description", oidText}},
 	"pg_attrdef":     {{"oid", oidOID}, {"adrelid", oidOID}, {"adnum", oidInt2}, {"adbin", oidText}},
@@ -79,6 +93,7 @@ var vcatRelations = map[string][]vcol{
 var regclassOids = map[string]uint32{
 	"pg_type": 1247, "pg_attribute": 1249, "pg_proc": 1255, "pg_class": 1259,
 	"pg_namespace": 2615, "pg_database": 1262, "pg_description": 2609,
+	"pg_am": 2601, "pg_constraint": 2606, "pg_index": 2610,
 }
 
 // vcatExprs are the supported select list expressions, keyed by their
@@ -93,6 +108,13 @@ var vcatExprs = map[string]struct {
 	"pg_catalog . pg_get_partkeydef ( c . oid )":                     {oidText, "", func(*session, vrow) any { return nil }},
 	"pg_catalog . pg_get_expr ( ad . adbin , ad . adrelid , true )":  {oidText, "", func(*session, vrow) any { return nil }},
 	"format_type ( nullif ( t . typbasetype , 0 ) , t . typtypmod )": {oidText, "", func(*session, vrow) any { return nil }},
+	// DBeaver indexes and constraints: no partial or expression indexes,
+	// no statistics and no CHECK constraints.
+	"pg_catalog . pg_get_expr ( i . indpred , i . indrelid )":                                         {oidText, "", func(*session, vrow) any { return nil }},
+	"pg_catalog . pg_get_expr ( i . indexprs , i . indrelid , true )":                                 {oidText, "", func(*session, vrow) any { return nil }},
+	"pg_catalog . pg_relation_size ( i . indexrelid )":                                                {oidInt8, "", func(*session, vrow) any { return nil }},
+	"pg_catalog . pg_stat_get_numscans ( i . indexrelid )":                                            {oidInt8, "", func(*session, vrow) any { return nil }},
+	"case when c . contype = c then substring ( pg_get_constraintdef ( c . oid ) , 7 ) else null end": {oidText, "", func(*session, vrow) any { return nil }},
 	// pgJDBC TypeInfoCache: search_path is the current schema and pg_catalog.
 	"typinput = pg_catalog.array_in :: regproc": {oidBool, "", func(s *session, r vrow) any {
 		return r["pg_type"]["typinput"] == "array_in"
@@ -228,6 +250,15 @@ func matchVirtualCatalog(toks []token) *catalogQuery {
 				o.desc = part[n-1].Value == "desc"
 				part = part[:n-1]
 			}
+			// A bare name is an output column first, as in PostgreSQL,
+			// e.g. DBeaver's "tc.relname as tabrelname ... ORDER BY tabrelname".
+			if len(part) == 1 && (part[0].Kind == tokWord || part[0].Kind == tokIdent) {
+				if it := q.outputColumn(part[0].Value); it != nil {
+					o.ref = &vexpr{kind: vColumn, alias: it.alias, name: it.name}
+					q.order = append(q.order, o)
+					continue
+				}
+			}
 			p := &vparser{toks: part}
 			o.ref = p.parseOperand()
 			if o.ref == nil || o.ref.kind != vColumn || !p.done() || !q.checkRefs(o.ref) {
@@ -346,6 +377,16 @@ func parseVFrom(toks []token) ([]vfrom, bool) {
 }
 
 var vfromKeywords = map[string]bool{"join": true, "inner": true, "left": true, "on": true, "outer": true}
+
+// outputColumn returns the column reference item labeled name, if any.
+func (q *vquery) outputColumn(name string) *vitem {
+	for i, it := range q.items {
+		if it.col.Name == name && it.expr == "" {
+			return &q.items[i]
+		}
+	}
+	return nil
+}
 
 func (q *vquery) relOf(alias string) []vcol {
 	for _, f := range q.from {
@@ -599,6 +640,7 @@ type vcatRun struct {
 	s      *session
 	params []any
 	snap   *catalogSnapshot
+	idx    []indexInfo // nil until loaded
 }
 
 func (vc *vcatRun) snapshot() (*catalogSnapshot, *pgError) {
@@ -637,6 +679,12 @@ func (vc *vcatRun) relation(rel string, hint map[string]any) ([]metaRow, *pgErro
 		rows = []metaRow{vc.s.databaseRow()}
 	case "pg_settings":
 		rows = vc.s.settingRows()
+	case "pg_index":
+		rows, perr = vc.indexRows(hint)
+	case "pg_constraint":
+		rows, perr = vc.constraintRows(hint)
+	case "pg_am":
+		rows = amRows()
 	}
 	if perr != nil {
 		return nil, perr
@@ -700,7 +748,26 @@ func (vc *vcatRun) classRows(hint map[string]any) ([]metaRow, *pgError) {
 			"relfrozenxid": "0", "relminmxid": "1",
 		}
 	}
-	return rows, nil
+	idx, perr := vc.indexes()
+	if perr != nil {
+		return nil, perr
+	}
+	for _, r := range rows {
+		for _, ix := range idx {
+			if r["oid"] == uint32(ix.tableID) {
+				r["relhasindex"] = true
+				break
+			}
+		}
+	}
+	if v, ok := hint["relkind"]; ok && compareValues("i", v) != 0 {
+		return rows, nil
+	}
+	irows, perr := vc.indexClassRows(hint)
+	if perr != nil {
+		return nil, perr
+	}
+	return append(rows, irows...), nil
 }
 
 func (vc *vcatRun) attributeRows(hint map[string]any) ([]metaRow, *pgError) {
@@ -751,13 +818,13 @@ func (s *session) columnsOf(tables []tableInfo) ([][]columnInfo, *pgError) {
 		return ret, nil
 	}
 	rows, perr := s.queryRows(context.Background(),
-		"SELECT TABLE_ID, NAME, TYPE, LENGTH, PRECISION, SCALE, FLAG FROM M$SYS_COLUMNS ORDER BY TABLE_ID, ID")
+		"SELECT TABLE_ID, NAME, TYPE, LENGTH, PRECISION, SCALE, FLAG, ID FROM M$SYS_COLUMNS ORDER BY TABLE_ID, ID")
 	if perr != nil {
 		return nil, perr
 	}
 	byID := map[int64][][]any{}
 	for _, r := range rows {
-		if len(r) < 7 {
+		if len(r) < 8 {
 			continue
 		}
 		if id, ok := catalogInt(r[0]); ok {

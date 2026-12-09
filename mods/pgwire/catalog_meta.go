@@ -18,6 +18,8 @@ import (
 
 // M$SYS_COLUMNS.FLAG bits.
 const (
+	colFlagPrimaryKey = 0x00400000
+	colFlagNotNull    = 0x00800000
 	colFlagBasetime   = 0x01000000
 	colFlagSummarized = 0x02000000
 	colFlagTagName    = 0x08000000
@@ -26,6 +28,7 @@ const (
 // columnInfo is a user column of a Machbase table.
 type columnInfo struct {
 	name      string
+	id        int64 // M$SYS_COLUMNS.ID, referenced by M$SYS_INDEX_COLUMNS.COL_ID
 	typ       api.ColumnType
 	length    int64
 	precision int64
@@ -38,10 +41,16 @@ func (c columnInfo) pgType() pgType {
 	return machColumnType(c.typ, c.length, c.precision, c.scale)
 }
 
-// notNull reports whether the column is the primary key (tag name) of a tag
-// table. Machbase has no other NOT NULL constraint.
+// notNull reports whether the column rejects NULL: a NOT NULL or PRIMARY KEY
+// column, or the tag name of a tag table.
 func (c columnInfo) notNull() bool {
-	return c.flag&colFlagTagName != 0
+	return c.flag&(colFlagNotNull|colFlagPrimaryKey|colFlagTagName) != 0
+}
+
+// primaryKey reports whether the column is the PRIMARY KEY of a table. The
+// tag name of a tag table is not: many rows share one tag name.
+func (c columnInfo) primaryKey() bool {
+	return c.flag&colFlagPrimaryKey != 0
 }
 
 // remark describes the Machbase role of a tag table column.
@@ -61,7 +70,7 @@ func (c columnInfo) remark() any {
 // with '_') are excluded.
 func (s *session) tableColumns(t tableInfo) ([]columnInfo, *pgError) {
 	rows, perr := s.queryRows(context.Background(),
-		"SELECT NAME, TYPE, LENGTH, PRECISION, SCALE, FLAG FROM M$SYS_COLUMNS WHERE TABLE_ID = "+strconv.FormatInt(t.id, 10)+" ORDER BY ID")
+		"SELECT NAME, TYPE, LENGTH, PRECISION, SCALE, FLAG, ID FROM M$SYS_COLUMNS WHERE TABLE_ID = "+strconv.FormatInt(t.id, 10)+" ORDER BY ID")
 	if perr != nil {
 		return nil, perr
 	}
@@ -69,7 +78,7 @@ func (s *session) tableColumns(t tableInfo) ([]columnInfo, *pgError) {
 }
 
 // parseColumns converts M$SYS_COLUMNS rows (NAME, TYPE, LENGTH, PRECISION,
-// SCALE, FLAG) of one table, ordered by ID, to the visible columns.
+// SCALE, FLAG, ID) of one table, ordered by ID, to the visible columns.
 func parseColumns(rows [][]any) []columnInfo {
 	var ret []columnInfo
 	for _, r := range rows {
@@ -87,6 +96,12 @@ func parseColumns(rows [][]any) []columnInfo {
 		c.precision, _ = catalogInt(r[3])
 		c.scale, _ = catalogInt(r[4])
 		c.flag, _ = catalogInt(r[5])
+		c.id = -1
+		if len(r) > 6 {
+			if id, ok := catalogInt(r[6]); ok {
+				c.id = id
+			}
+		}
 		ret = append(ret, c)
 	}
 	return ret
@@ -550,7 +565,9 @@ func primaryKeyQuery(toks []token, types map[string]uint32) *catalogQuery {
 			tname := pgColumnName(t.name)
 			seq := int16(0)
 			for _, c := range cols {
-				if !c.notNull() {
+				// The tag name identifies the rows of a tag table for JDBC
+				// clients, unlike the pg_constraint rows of DBeaver.
+				if !c.primaryKey() && c.flag&colFlagTagName == 0 {
 					continue
 				}
 				seq++

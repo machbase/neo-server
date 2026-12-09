@@ -157,6 +157,9 @@ func matchCatalog(toks []token) *catalogQuery {
 			},
 		}
 	}
+	if cq := matchDefinitionFunc(toks); cq != nil {
+		return cq
+	}
 	if cq := matchMetadata(toks, q); cq != nil {
 		return cq
 	}
