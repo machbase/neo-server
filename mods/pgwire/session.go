@@ -653,6 +653,9 @@ func (s *session) handleQuery(sql string) error {
 	case len(stmts) > 1:
 		perr := newError(codeFeatureNotSupported, "multiple statements in a single query are not supported")
 		perr.Hint = "Send one statement per query."
+		if isNpgsqlTypeLoading(stmts) {
+			perr.Hint = "Npgsql: add \"Server Compatibility Mode=NoTypeLoading\" to the connection string."
+		}
 		s.sendError(perr)
 		s.failTx()
 	default:
@@ -668,6 +671,13 @@ func (s *session) handleQuery(sql string) error {
 		s.closePortals(false, false)
 	}
 	return s.readyForQuery()
+}
+
+// isNpgsqlTypeLoading reports whether stmts is the type loading batch that
+// Npgsql sends when it bootstraps a data source.
+func isNpgsqlTypeLoading(stmts []string) bool {
+	return joinTokens(trimSemicolon(tokenize(stmts[0]))) == "select version ( )" &&
+		strings.Contains(strings.ToLower(stmts[1]), "pg_type")
 }
 
 // allControl reports whether every statement is a control statement that

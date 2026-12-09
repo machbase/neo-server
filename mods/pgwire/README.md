@@ -2,7 +2,7 @@
 
 machbase-neo can accept connections from PostgreSQL client drivers (Go pgx / lib/pq,
 JDBC, Python psycopg 3, SQLAlchemy + pandas, ...). The listener is implemented in
-`mods/pgwire` and maps every PostgreSQL session 1:1 to a Machbase (machnet)
+this package (`mods/pgwire`) and maps every PostgreSQL session 1:1 to a Machbase (machnet)
 connection.
 
 > **Principle: the SQL dialect is Machbase SQL.**
@@ -234,7 +234,35 @@ domain over `text`, so pass `str` values), and so is the argument inlining of
 | asyncpg 0.32 | Verified (params, `executemany`, transactions, cursors, COPY, pool) |
 | node-postgres `pg` 8.23 + `pg-copy-streams` | Verified, except multi-statement simple queries |
 | psql 14 | Verified (queries, meta-commands above) |
-| Npgsql (.NET), Grafana PostgreSQL data source | Not verified |
+| Npgsql 8.0 (.NET) | Verified with `Server Compatibility Mode=NoTypeLoading` (params, types, prepare, batch, transactions, binary COPY import, text COPY export, pool) |
+| Grafana 11.6 PostgreSQL data source | Verified (health check, time series and table queries) |
+
+Npgsql loads the server types at startup with a multi-statement `pg_type`
+query, which the listener rejects. Add `Server Compatibility Mode=NoTypeLoading`
+to the connection string so Npgsql uses its built-in type mapping:
+
+```
+Host=127.0.0.1;Port=5655;Username=sys;Password=manager;Database=machbase;Server Compatibility Mode=NoTypeLoading
+```
+
+Grafana: add a PostgreSQL data source (host `host:5655`, database `machbase`,
+TLS mode `disable` for loopback or a TLS certificate for remote access) and
+write queries in Code mode with Machbase SQL. `$__timeFilter()` and
+`$__timeFrom()` expand to RFC 3339 strings that Machbase does not accept; use
+the nanosecond epoch macros instead:
+
+```sql
+SELECT time, value FROM example
+WHERE name = 'sensor-1' AND $__unixEpochNanoFilter(time)
+ORDER BY time
+```
+
+`$__unixEpochNanoFrom()` / `$__unixEpochNanoTo()` work in `BETWEEN`, and
+`DATE_TRUNC('minute', time, 10)` aggregates into intervals. The visual query
+builder lists no tables because it reads `information_schema`.
+
+The Npgsql and Grafana checks run as Docker tests (`TestDockerNpgsql`,
+`TestDockerGrafana`) where Docker is available.
 
 ## Observability
 
@@ -247,7 +275,15 @@ domain over `text`, so pass `str` values), and so is the argument inlining of
 - On shutdown, idle sessions receive `57P01`; running statements are canceled
   after a 5 second grace period.
 
-## Performance (reference, 1M rows, local)
+## Performance (reference, local)
+
+Measured once on a local machine against a real engine; treat the numbers as
+relative, not as guarantees.
+
+### Query (read)
+
+Time to fetch all rows of a 1M-row `SELECT` result. "neo-client (direct)" is the
+baseline without the PostgreSQL protocol layer.
 
 | Client | Time |
 |---|---|
@@ -258,11 +294,19 @@ domain over `text`, so pass `str` values), and so is the argument inlining of
 | psycopg text | 1.03 s |
 | pandas `read_sql` | 1.94 s |
 
-Loading (100k rows, 4 columns, psycopg 3): pandas `to_sql` with COPY
-(`method=pg_copy` above) 0.55 s (~180k rows/s); default `to_sql`
-(`executemany`) ~14k rows/s.
+Server memory stays flat while streaming results.
 
-Server memory stays flat while streaming.
+### Loading (write)
+
+| Method | Data | Throughput |
+|---|---|---|
+| psycopg `executemany` (INSERT) | 1M rows | ~24k rows/s (42.2 s) |
+| pandas `to_sql` default (`executemany`) | 100k rows, 4 columns | ~14k rows/s |
+| pandas `to_sql` with COPY (`method=pg_copy` above) | 100k rows, 4 columns | ~180k rows/s (0.55 s) |
+
+`COPY FROM STDIN` is served by Machbase `APPEND`, so it is the recommended path
+for bulk loading over the PostgreSQL protocol. The neo-client append API itself
+was not part of this comparison.
 
 ## Limitations
 

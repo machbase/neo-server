@@ -405,6 +405,11 @@ func TestEmptyAndMultiStatement(t *testing.T) {
 	require.Equal(t, codeFeatureNotSupported, pgErrCode(err))
 	require.Empty(t, ts.lastDB().history())
 
+	_, err = execSimple(conn, "SELECT version();\nSELECT ns.nspname, t.oid FROM pg_type AS t")
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	require.Contains(t, pgErr.Hint, "NoTypeLoading")
+
 	// scripts of control statements run one by one (asyncpg pool reset)
 	rs, err = execSimple(conn, "SELECT pg_advisory_unlock_all();\nCLOSE ALL;\nUNLISTEN *;\nRESET ALL;")
 	require.NoError(t, err)
