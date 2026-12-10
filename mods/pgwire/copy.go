@@ -751,7 +751,7 @@ func (in *copyIn) finish() (string, *pgError) {
 		perr.Detail = fmt.Sprintf("%d rows were stored; COPY into Machbase is not transactional.", success)
 		return "", perr
 	}
-	if skipped := in.skipped + fail; skipped > 0 {
+	if skipped := in.skipped + fail; skipped > 0 && in.s.params.noticeAllowed("NOTICE") {
 		in.s.be.Send(&pgproto3.NoticeResponse{
 			Severity:            "NOTICE",
 			SeverityUnlocalized: "NOTICE",

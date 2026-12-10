@@ -31,10 +31,26 @@ type sessionParams struct {
 	extraFloatDigits string
 	statementTimeout time.Duration
 	searchPath       string // empty means defaultSearchPath
+	clientMinMsgs    string
 }
 
+const defaultClientMinMessages = "notice"
+
 func defaultSessionParams() sessionParams {
-	return sessionParams{timeZone: defaultTimeZone, loc: time.UTC, extraFloatDigits: "1"}
+	return sessionParams{timeZone: defaultTimeZone, loc: time.UTC, extraFloatDigits: "1",
+		clientMinMsgs: defaultClientMinMessages}
+}
+
+// messageLevels orders the client_min_messages levels like PostgreSQL.
+var messageLevels = map[string]int{
+	"debug5": 1, "debug4": 2, "debug3": 3, "debug2": 4, "debug1": 5, "debug": 5,
+	"log": 6, "notice": 7, "warning": 8, "error": 9,
+}
+
+// noticeAllowed reports whether a notice of severity sev ("NOTICE" or
+// "WARNING") passes the client_min_messages filter.
+func (p *sessionParams) noticeAllowed(sev string) bool {
+	return messageLevels[strings.ToLower(sev)] >= messageLevels[p.clientMinMsgs]
 }
 
 // reportedParams lists the parameters sent with ParameterStatus, using the
@@ -139,6 +155,21 @@ func (p *sessionParams) setParam(name, value string) (string, error) {
 				"invalid value for parameter \"statement_timeout\": %q", value)
 		}
 		p.statementTimeout = d
+		return "", nil
+	case "client_min_messages":
+		v := strings.ToLower(strings.TrimSpace(value))
+		if _, ok := messageLevels[v]; !ok {
+			return "", newError(codeInvalidParameterValue,
+				"invalid value for parameter \"client_min_messages\": %q", value)
+		}
+		p.clientMinMsgs = v
+		return "", nil
+	case "bytea_output":
+		// bytea values are always sent in the hex format.
+		if !strings.EqualFold(strings.TrimSpace(value), "hex") {
+			return "", newError(codeFeatureNotSupported,
+				"bytea_output %q is not supported, only \"hex\" is supported", value)
+		}
 		return "", nil
 	case "lock_timeout", "idle_in_transaction_session_timeout":
 		// These timeouts are not enforced; only the default (disabled) is accepted.
@@ -257,6 +288,10 @@ func (s *session) paramValue(name string) (string, bool) {
 		return s.params.searchPath, true
 	case "lock_timeout", "idle_in_transaction_session_timeout":
 		return "0", true
+	case "client_min_messages":
+		return s.params.clientMinMsgs, true
+	case "bytea_output":
+		return "hex", true
 	case "transaction_isolation", "transaction isolation level", "default_transaction_isolation":
 		return "read committed", true
 	case "transaction_read_only", "default_transaction_read_only", "in_hot_standby":
@@ -309,13 +344,20 @@ const (
 type control struct {
 	kind  controlKind
 	tag   string
-	name  string    // savepoint, parameter or statement name
-	value string    // SET value
-	label string    // column label for single-value SELECT
-	text  string    // value for single-value SELECT
-	num   *int32    // integer value for single-value SELECT, replaces text
-	more  []control // further items of a multi-value SELECT, e.g. "current_schema(), session_user"
-	err   *pgError  // set when the statement is recognized but invalid
+	name  string // savepoint, parameter or statement name
+	value string // SET value
+	label string // column label for single-value SELECT
+	text  string // value for single-value SELECT
+	num   *int32 // integer value for single-value SELECT, replaces text
+	// cancel is the backend pid of "SELECT pg_cancel_backend(pid)"; the
+	// cancel runs when the statement is executed and sets canceled.
+	cancel   *uint32
+	canceled bool
+	// setConfig marks "SELECT set_config(name, value, false)"; the
+	// parameter is set when the statement is executed.
+	setConfig bool
+	more      []control // further items of a multi-value SELECT, e.g. "current_schema(), session_user"
+	err       *pgError  // set when the statement is recognized but invalid
 
 	// Cursor statements: DECLARE options, the offset of the query after
 	// FOR, and the FETCH/MOVE row count (-1 for ALL).
@@ -524,6 +566,9 @@ func (s *session) parseControl(toks []token) control {
 		}
 		return control{}
 	case "select":
+		if ctl, ok := parseSetConfig(m); ok {
+			return ctl
+		}
 		return s.parseSelectValue(m)
 	case "declare":
 		return parseDeclare(m)
@@ -669,6 +714,72 @@ func (s *session) parseSelectValue(m *tokenMatcher) control {
 	return ret
 }
 
+// parseSetConfig recognizes "SELECT set_config('name', 'value', false)",
+// optionally restricted with "FROM pg_show_all_settings() WHERE name =
+// 'name'" as pgAdmin sends it while connecting. m is positioned after SELECT.
+func parseSetConfig(m *tokenMatcher) (control, bool) {
+	start := m.pos
+	fail := func() (control, bool) { m.pos = start; return control{}, false }
+	qualified := func() {
+		if m.pos+1 < len(m.toks) && m.toks[m.pos].Kind == tokWord && m.toks[m.pos].Value == "pg_catalog" &&
+			m.toks[m.pos+1].Kind == tokPunct && m.toks[m.pos+1].Value == "." {
+			m.pos += 2
+		}
+	}
+	str := func() (string, bool) {
+		if m.done() || m.toks[m.pos].Kind != tokString {
+			return "", false
+		}
+		m.pos++
+		return m.toks[m.pos-1].Value, true
+	}
+	qualified()
+	if _, ok := m.word("set_config"); !ok || !m.punct("(") {
+		return fail()
+	}
+	name, ok := str()
+	if !ok || !m.punct(",") {
+		return fail()
+	}
+	value, ok := str()
+	if !ok || !m.punct(",") {
+		return fail()
+	}
+	local, ok := m.word("false", "true")
+	if !ok || !m.punct(")") {
+		return fail()
+	}
+	label := "set_config"
+	if _, ok := m.word("as"); ok {
+		if label, ok = m.name(); !ok {
+			return fail()
+		}
+	}
+	if _, ok := m.word("from"); ok {
+		qualified()
+		if _, ok := m.word("pg_show_all_settings"); !ok || !m.punct("(") || !m.punct(")") {
+			return fail()
+		}
+		if _, ok := m.word("where"); !ok {
+			return fail()
+		}
+		if _, ok := m.word("name"); !ok || !m.punct("=") {
+			return fail()
+		}
+		if filter, ok := str(); !ok || !strings.EqualFold(filter, name) {
+			return fail()
+		}
+	}
+	if !m.done() {
+		return fail()
+	}
+	if local == "true" {
+		return control{kind: ctlSelectValue, err: newError(codeFeatureNotSupported,
+			"set_config() with is_local = true is not supported")}, true
+	}
+	return control{kind: ctlSelectValue, tag: "SELECT 1", label: label, name: name, value: value, setConfig: true}, true
+}
+
 // splitColumnAlias removes a trailing "[AS] alias" from the tokens of a
 // single-value SELECT list and returns the alias, e.g. "current_schema() AS schema".
 func splitColumnAlias(toks []token) ([]token, string) {
@@ -706,6 +817,12 @@ func (s *session) matchSelectValue(rest []token) control {
 			}
 			arg = t.Value
 			sb.WriteString("$")
+		case tokNumber:
+			if arg != "" || i == 0 {
+				return control{}
+			}
+			arg = t.Value
+			sb.WriteString("#")
 		case tokWord, tokPunct:
 			sb.WriteString(t.Value)
 		default:
@@ -726,6 +843,13 @@ func (s *session) matchSelectValue(rest []token) control {
 	case "pg_backend_pid()", "pg_catalog.pg_backend_pid()":
 		pid := int32(s.pid)
 		return control{kind: ctlSelectValue, tag: "SELECT 1", label: "pg_backend_pid", num: &pid}
+	case "pg_cancel_backend(#)", "pg_catalog.pg_cancel_backend(#)":
+		pid, err := strconv.ParseUint(arg, 10, 32)
+		if err != nil {
+			return control{}
+		}
+		p := uint32(pid)
+		return control{kind: ctlSelectValue, tag: "SELECT 1", label: "pg_cancel_backend", cancel: &p}
 	case "pg_advisory_unlock_all()", "pg_catalog.pg_advisory_unlock_all()":
 		// Advisory locks do not exist; the function returns void.
 		return control{kind: ctlSelectValue, tag: "SELECT 1", label: "pg_advisory_unlock_all"}
@@ -747,6 +871,10 @@ func (c control) selectValue() ([]Column, []any) {
 	cols := make([]Column, 0, 1+len(c.more))
 	vals := make([]any, 0, 1+len(c.more))
 	for _, it := range append([]control{c}, c.more...) {
+		if it.cancel != nil {
+			cols, vals = append(cols, Column{Name: it.label, OID: oidBool}), append(vals, it.canceled)
+			continue
+		}
 		if it.num != nil {
 			cols, vals = append(cols, Column{Name: it.label, OID: oidInt4}), append(vals, *it.num)
 			continue

@@ -26,8 +26,10 @@ const (
 	userSchemaOidBase uint32 = 1 << 30
 	// roleOidBase + USER_ID is the oid of a user role.
 	roleOidBase uint32 = 16384
-	// databaseOid is the oid of the only database.
-	databaseOid uint32 = 5
+	// databaseOid is the oid of the only database. It is above 16383 so
+	// that tools like pgAdmin treat it as a user database, and below the
+	// user schema oids so that it does not collide with them.
+	databaseOid uint32 = userSchemaOidBase - 1
 	// sysUserID is the USER_ID of SYS, the owner of the system schemas.
 	sysUserID int64 = 1
 )
@@ -138,6 +140,16 @@ func (c *catalogSnapshot) userSchemas(current string) []schemaInfo {
 	return ret
 }
 
+// userIDs returns the USER_IDs of all users ordered by name.
+func (c *catalogSnapshot) userIDs() []int64 {
+	ids := make([]int64, 0, len(c.users))
+	for uid := range c.users {
+		ids = append(ids, uid)
+	}
+	sort.Slice(ids, func(i, j int) bool { return c.users[ids[i]] < c.users[ids[j]] })
+	return ids
+}
+
 // allSchemas returns the user schemas and the system schemas, ordered by name.
 func (c *catalogSnapshot) allSchemas(current string) []schemaInfo {
 	ret := append(c.userSchemas(current),
@@ -220,4 +232,74 @@ func (s *session) setSearchPath(value string) *pgError {
 	}
 	s.params.searchPath = strings.Join(items, ", ")
 	return nil
+}
+
+// parseRelationName splits a relation name in the text form of regclass,
+// e.g. `"sys"."example"`, `sys.example` or `example`. Unquoted parts are
+// folded to lower case.
+func parseRelationName(text string) (schema, name string, ok bool) {
+	var parts []string
+	for i := 0; i < len(text); {
+		var part string
+		if text[i] == '"' {
+			var sb strings.Builder
+			j := i + 1
+			for ; j < len(text); j++ {
+				if text[j] == '"' {
+					if j+1 < len(text) && text[j+1] == '"' {
+						sb.WriteByte('"')
+						j++
+						continue
+					}
+					break
+				}
+				sb.WriteByte(text[j])
+			}
+			if j >= len(text) {
+				return "", "", false
+			}
+			part, i = sb.String(), j+1
+		} else {
+			j := strings.IndexByte(text[i:], '.')
+			if j < 0 {
+				j = len(text) - i
+			}
+			part, i = strings.ToLower(strings.TrimSpace(text[i:i+j])), i+j
+		}
+		if part == "" {
+			return "", "", false
+		}
+		parts = append(parts, part)
+		if i < len(text) {
+			if text[i] != '.' || i+1 == len(text) {
+				return "", "", false
+			}
+			i++
+		}
+	}
+	switch len(parts) {
+	case 1:
+		return "", parts[0], true
+	case 2:
+		return parts[0], parts[1], true
+	}
+	return "", "", false
+}
+
+// findTable returns the visible table that a relation name refers to. An
+// unqualified name and the "public" schema resolve in the current schema.
+func (c *catalogSnapshot) findTable(current, text string) (tableInfo, bool) {
+	schema, name, ok := parseRelationName(text)
+	if !ok {
+		return tableInfo{}, false
+	}
+	if schema == "" || schema == schemaPublic {
+		schema = current
+	}
+	for _, t := range c.tables {
+		if t.schema == schema && pgColumnName(t.name) == name {
+			return t, true
+		}
+	}
+	return tableInfo{}, false
 }

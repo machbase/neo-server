@@ -5,9 +5,10 @@ import (
 	"strings"
 )
 
-// This file answers simple SELECTs on information_schema.tables and
-// information_schema.columns, e.g. the table and column lists of the Grafana
-// query builder. Only a single-relation SELECT whose select list items are
+// This file answers simple SELECTs on information_schema.tables,
+// information_schema.columns and information_schema.schemata, e.g. the table
+// and column lists of the Grafana query builder. Only a single-relation
+// SELECT whose select list items are
 // columns (optionally in quote_ident()) and whose WHERE clause is an AND of
 // simple comparisons is supported; any other shape falls back to the empty
 // answer of systemCatalogQuery. A predicate on table_schema that cannot be
@@ -23,6 +24,8 @@ var infoSchemaColumns = map[string][]string{
 		"column_default", "is_nullable", "data_type", "character_maximum_length", "character_octet_length",
 		"numeric_precision", "numeric_precision_radix", "numeric_scale", "datetime_precision",
 		"udt_catalog", "udt_schema", "udt_name", "is_identity", "is_generated", "is_updatable"},
+	"schemata": {"catalog_name", "schema_name", "schema_owner", "default_character_set_catalog",
+		"default_character_set_schema", "default_character_set_name", "sql_path"},
 }
 
 var infoSchemaIntColumns = map[string]bool{
@@ -376,6 +379,21 @@ func infoSchemaMatch(s *session, params []any, preds []infoSchemaPred, row metaR
 // whose table-level columns do not pass keep are skipped, so that the
 // columns of other tables are not read.
 func (s *session) infoSchemaRows(view string, keep func(metaRow) bool) ([]metaRow, *pgError) {
+	if view == "schemata" {
+		snap, perr := s.snapshot()
+		if perr != nil {
+			return nil, perr
+		}
+		var rows []metaRow
+		for _, sc := range snap.allSchemas(s.currentSchema()) {
+			owner, ok := snap.users[sc.uid]
+			if !ok {
+				owner = sc.name
+			}
+			rows = append(rows, metaRow{"catalog_name": s.database, "schema_name": sc.name, "schema_owner": owner})
+		}
+		return rows, nil
+	}
 	tables, perr := s.allTables()
 	if perr != nil {
 		return nil, perr

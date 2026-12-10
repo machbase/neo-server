@@ -280,11 +280,12 @@ func TestInformationSchema(t *testing.T) {
 	// Unsupported shapes keep the empty answer of system catalog queries.
 	for _, sql := range []string{
 		"select table_name from information_schema.columns where x = 1 order by 1",
-		"select count(*) from information_schema.tables",
 		"select t.table_name from information_schema.tables t join information_schema.columns c on c.table_name = t.table_name",
 	} {
 		require.Empty(t, query(sql), sql)
 	}
+	// Over the empty answer an aggregate still yields one row.
+	require.Equal(t, [][]string{{"0"}}, query("select count(*) from information_schema.tables"))
 }
 
 func TestInformationSchemaPredicates(t *testing.T) {

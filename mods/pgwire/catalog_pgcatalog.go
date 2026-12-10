@@ -82,6 +82,9 @@ var vcatRelations = map[string][]vcol{
 		{"conpfeqop", oidText}, {"conppeqop", oidText}, {"conffeqop", oidText}, {"confdelsetcols", oidInt2Array},
 		{"conexclop", oidText}, {"conbin", oidText}},
 	"pg_am": {{"oid", oidOID}, {"amname", oidName}, {"amhandler", oidText}, {"amtype", oidChar}},
+	"pg_tables": {{"schemaname", oidName}, {"tablename", oidName}, {"tableowner", oidName},
+		{"tablespace", oidName}, {"hasindexes", oidBool}, {"hasrules", oidBool}, {"hastriggers", oidBool},
+		{"rowsecurity", oidBool}},
 	// Relations without rows, for LEFT OUTER JOINs.
 	"pg_description": {{"objoid", oidOID}, {"classoid", oidOID}, {"objsubid", oidInt4}, {"description", oidText}},
 	"pg_attrdef":     {{"oid", oidOID}, {"adrelid", oidOID}, {"adnum", oidInt2}, {"adbin", oidText}},
@@ -685,6 +688,8 @@ func (vc *vcatRun) relation(rel string, hint map[string]any) ([]metaRow, *pgErro
 		rows, perr = vc.constraintRows(hint)
 	case "pg_am":
 		rows = amRows()
+	case "pg_tables":
+		rows, perr = vc.tablesViewRows()
 	}
 	if perr != nil {
 		return nil, perr
@@ -706,6 +711,34 @@ func (vc *vcatRun) namespaceRows() ([]metaRow, *pgError) {
 	var rows []metaRow
 	for _, sc := range snap.allSchemas(vc.s.currentSchema()) {
 		rows = append(rows, metaRow{"oid": sc.oid, "nspname": sc.name, "nspowner": roleOid(sc.uid)})
+	}
+	return rows, nil
+}
+
+// tablesViewRows are the rows of the pg_tables view. The owner of a table
+// is the user that its schema is named after.
+func (vc *vcatRun) tablesViewRows() ([]metaRow, *pgError) {
+	snap, perr := vc.snapshot()
+	if perr != nil {
+		return nil, perr
+	}
+	idx, perr := vc.indexes()
+	if perr != nil {
+		return nil, perr
+	}
+	rows := make([]metaRow, len(snap.tables))
+	for i, t := range snap.tables {
+		hasIndex := false
+		for _, ix := range idx {
+			if ix.tableID == t.id {
+				hasIndex = true
+				break
+			}
+		}
+		rows[i] = metaRow{
+			"schemaname": t.schema, "tablename": pgColumnName(t.name), "tableowner": t.schema,
+			"hasindexes": hasIndex, "hasrules": false, "hastriggers": false, "rowsecurity": false,
+		}
 	}
 	return rows, nil
 }

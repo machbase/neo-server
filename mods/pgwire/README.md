@@ -88,11 +88,22 @@ TLS uses the server certificate of machbase-neo. Only protocol 3.0 is supported.
 - `lock_timeout` and `idle_in_transaction_session_timeout` accept only zero
   (`0`, `0ms`, `0s`, ...); nonzero values fail with `0A000`. Use
   `--pg-wire-idle-in-tx-timeout` for the server-wide idle-in-transaction limit.
+- `client_min_messages` (`debug5` ... `error`) filters the NOTICE / WARNING
+  messages that the listener sends, like PostgreSQL. `bytea_output` accepts
+  `hex` only. `SELECT set_config('name', 'value', false)` (optionally
+  `FROM pg_show_all_settings() WHERE name = 'name'`, as sent by pgAdmin)
+  sets a supported parameter like `SET`; `is_local = true` fails with
+  `0A000`.
 - A simple query with several statements is rejected with `0A000`, unless
-  every statement is a session control statement handled by the listener
-  (`SET`, `RESET`, `SHOW`, `BEGIN`/`COMMIT`, `CLOSE ALL`, `UNLISTEN`,
-  `SELECT pg_advisory_unlock_all()`, ...). Such scripts, like the asyncpg pool
-  connection reset, run statement by statement.
+  every statement is answered by the listener itself: a session control
+  statement (`SET`, `RESET`, `SHOW`, `set_config()`, `BEGIN`/`COMMIT`,
+  `CLOSE ALL`, `UNLISTEN`, `SELECT pg_advisory_unlock_all()`, ...) or a
+  recognized catalog query without parameters. Such scripts, like the asyncpg
+  pool connection reset or the pgAdmin connection script, run statement by
+  statement. A batch that contains Machbase SQL, `DECLARE`, or an
+  unrecognized system catalog query is still rejected as a whole, because
+  Machbase SQL cannot be split safely by the listener (string literal and
+  comment syntax, partial execution of a failed batch, error position).
 
 ## Placeholders
 
@@ -103,6 +114,17 @@ TLS uses the server certificate of machbase-neo. Only protocol 3.0 is supported.
 | `:name` | Rejected; named binding is done client-side by drivers |
 
 `?` inside string literals, quoted identifiers, and comments is left untouched.
+
+## INSERT ... RETURNING
+
+Machbase has no `RETURNING` clause. The listener emulates it for the form
+that GUI grids send: `INSERT INTO t (cols) VALUES (one row) RETURNING col
+[, col ...]`, where every returned column is given in the `VALUES` list as a
+literal or a `$n` parameter (casts allowed). The `INSERT` runs on the engine
+without `RETURNING` and the listener returns the inserted values (no row when
+nothing was inserted). Other forms, e.g. multi-row `VALUES`, `INSERT ...
+SELECT`, `RETURNING *`, or a column filled by a default, are passed to the
+engine unchanged and fail there.
 
 ## Transactions
 
@@ -291,7 +313,11 @@ Any other `SELECT` / `WITH` statement that reads a PostgreSQL system catalog
 (`pg_catalog.*`, `information_schema.*`, or a well-known unqualified name such
 as `pg_proc`, `pg_index`, `pg_enum` right after `FROM` / `JOIN`, also in
 subqueries) returns an empty result instead of a syntax error. The column names
-follow the select list and all columns are `text`. This lets GUI database
+follow the select list and all columns are `text`. If the select list has
+only aggregate calls and no `GROUP BY` (`SELECT count(*) FROM
+pg_catalog.pg_extension WHERE ...`), the answer is one row, as for an empty
+table in PostgreSQL: `count` is `0` (`bigint`) and other aggregates are NULL.
+This lets GUI database
 tools get past their extension, role, index, and constraint lookups.
 
 `information_schema.tables` and `information_schema.columns` are answered
@@ -312,6 +338,79 @@ Machbase metadata (verified with pgJDBC 42.7.8 and psql 14):
 - psql: `\dt [pattern]`, `\d name`, `\d+ name`, `\dn`, `\l`, and `\du`. The
   table type is shown as `Machbase log table`, `Machbase tag table`, ...
 
+SQLAlchemy reflection lists the login user's tables only; `schema=` other
+than the login user's schema is not supported.
+
+asyncpg: the type lookup that asyncpg issues for the unspecified parameter
+type of Machbase `VARCHAR` / `JSON` parameters is answered (the type is a
+domain over `text`, so pass `str` values), and so is the argument inlining of
+`copy_from_query()`.
+
+## SQL IDE compatibility
+
+Validation status as of 2026-12-10. **GUI** means observed in the application;
+**replay** means the application's SQL and parameters were executed against
+a real Machbase engine, not that the corresponding UI was verified.
+An empty catalog response is a failure when a visible object should be returned.
+
+| Capability | DBeaver 26.3.0 | Beekeeper Studio 6.3.5 | pgAdmin 4 9.19 |
+|---|---|---|---|
+| Connection initialization | GUI (recorded) + pgJDBC 42.7.14 replay | GUI (recorded) + node-postgres 8.23 replay | GUI (recorded) + REST flow |
+| Database / schema / table / column browsing | GUI (recorded) + replay | GUI (recorded: entities, View Structure) + replay | GUI (recorded) + REST flow |
+| Indexes / primary keys / constraints | GUI + replay | Index / primary key replay | GUI (web mode) + REST flow (nodes, properties, SQL) |
+| Table data / SQL editor | GUI (recorded: Data tab, SQL editor); SELECT replay repeated | GUI (recorded: data tab, query tab) + replay | GUI (recorded: Query Tool, View/Edit Data) + REST flow |
+| Row editing | GUI (recorded: Data tab cell edit + Save, checked in the database) | GUI (recorded: cell edit + Apply, checked in the database) + insert / delete / commit replay | GUI (recorded: cell edit + Save, checked in the database) + insert / delete through the REST API |
+| DDL display | Table DDL tab (GUI, recorded), index / constraint functions | "SQL: Create" replay returns Machbase DDL | SQL tab of tables, indexes and constraints (GUI for a table) |
+| GUI evidence | Navigator, Data, SQL Editor, Indexes, Constraints, recorded walkthrough | Recorded walkthrough (see below) | Object Explorer tree (all collections expanded without error), table SQL tab, recorded walkthrough |
+
+Summary per tool:
+
+- **DBeaver**: supported for browsing, table DDL, data viewing, the SQL
+  editor and grid edits of TRANSACTION tables with a primary key.
+- **Beekeeper Studio**: supported for browsing, data, SQL and grid edits of
+  TRANSACTION tables with a primary key (verified in the GUI and by replay of
+  its SQL).
+- **pgAdmin 4**: supported for connection, the Object Explorer (databases,
+  schemas, tables, columns, constraints, indexes, roles), properties and SQL
+  tabs, the Query Tool, and View/Edit Data including insert / update / delete
+  on TRANSACTION tables with a primary key. Functions, views, sequences,
+  triggers, foreign keys and the other PostgreSQL object collections are
+  empty. Dashboards and statistics show no data.
+
+The latest recheck (after the pgAdmin work) passed DBeaver's navigator/data
+replay, Beekeeper's replay checks with no unexpected failures (SYS, and a
+restricted user that sees only the granted `sys.logt`), and the pgAdmin
+REST flow for SYS and a restricted user with no failures. The LOOKUP
+transaction-write rejection was checked separately as an expected
+limitation. pgwire and server `TestPgWire*` race tests passed; pgwire
+statement coverage remained **95.5%**.
+
+GUI walkthroughs of pgAdmin 4 (desktop web UI) and Beekeeper Studio were
+recorded with Playwright, and DBeaver (SWT, which Playwright cannot drive)
+was recorded by running its Linux build in a container on a virtual X display
+driven by `xdotool`, all against a demo server (a TAG table `sensors` and a
+TRANSACTION table `devices` with a primary key). Each one connects with a new
+PostgreSQL connection, browses the tables, runs
+`SELECT name, COUNT(*), MIN(value), MAX(value) FROM sensors GROUP BY name`
+(3 rows), edits one `devices` cell in the data grid and saves it; the
+recording fails unless every step shows its expected result and the edited
+value is read back from Machbase. Both runs had only application-internal
+page errors (pgAdmin: React error #185 when the Query Tool opens; Beekeeper:
+Tabulator `verticalFillMode` while a hidden grid redraws) and no visible
+failure. Column comments are shown by pgAdmin but appear as `(NULL)` in
+Beekeeper's View Structure. The DBeaver run also opened the table DDL tab,
+which shows a PostgreSQL-style `CREATE TABLE sys.sensors (...)`.
+
+For the supported paths, choose a **PostgreSQL** connection, the configured
+pgwire port (default `5655`), database `machbase`, and a Machbase user.
+Use `sslmode=disable` only for local checks or configure TLS for remote access.
+Write **Machbase SQL**, normally with the owner schema (`sys.t`), not arbitrary
+PostgreSQL SQL. Send general SQL statements individually. PostgreSQL-specific
+DDL designers, EXPLAIN/maintenance tools and server dashboards are not covered
+by the browsing checks.
+
+### DBeaver
+
 DBeaver (26.3.0, PostgreSQL connection type with pgJDBC 42.7): the connect
 flow (settings, database, namespaces, type cache, SQL editor `search_path`)
 and the navigator queries for schemas, tables, and columns are answered by the
@@ -320,18 +419,59 @@ statements run on the engine. Indexes, primary key / unique constraints, and
 `NOT NULL` are shown from Machbase metadata; comments, column defaults, and
 foreign keys are shown empty. Verified in the DBeaver GUI: the navigator tree
 (database, schema, tables, columns with their types, table and schema level
-Indexes, Constraints), the table Data tab, and SQL editor queries. With the default "show system objects" setting off, only
+Indexes, Constraints), the table DDL and Data tabs, SQL editor queries, and
+a Data tab cell edit saved with Save (an `UPDATE` on a TRANSACTION table with
+a primary key, read back from Machbase). With the default "show system objects" setting off, only
 the user schemas are listed. A "Generic" JDBC connection with the pgJDBC driver
 (`jdbc:postgresql://host:5655/machbase`) also works through
 `DatabaseMetaData`.
 
-SQLAlchemy reflection lists the login user's tables only; `schema=` other
-than the login user's schema is not supported.
+### Beekeeper Studio
 
-asyncpg: the type lookup that asyncpg issues for the unspecified parameter
-type of Machbase `VARCHAR` / `JSON` parameters is answered (the type is a
-domain over `text`, so pass `str` values), and so is the argument inlining of
-`copy_from_query()`.
+Beekeeper Studio (6.3.5, PostgreSQL connection with node-postgres): the
+catalog queries of its PostgreSQL client (table and column lists,
+`information_schema.schemata`, `pg_tables` owner, indexes with
+`CROSS JOIN LATERAL`, primary keys and row count on `'schema.table'::regclass`,
+the generated "SQL: Create" script) are recognized by fingerprints and
+answered from Machbase metadata. The create script is Machbase DDL
+(`CREATE TAG TABLE ...` with `BASETIME` / `SUMMARIZED`, plus the secondary
+`CREATE INDEX` statements). Table and index sizes are reported as 0, and
+`pg_cancel_backend(pid)` cancels the running statement of a session of the
+same user (`SYS` may cancel any session). Beekeeper applies grid edits in a
+`BEGIN ... COMMIT` block and needs a primary key, so editing works on
+TRANSACTION tables with a `PRIMARY KEY` only; LOOKUP / VOLATILE tables fail
+with "not supported in a transaction" (use the query editor), and LOG / TAG
+tables are read-only in the grid (the tag name is not a row key).
+
+### pgAdmin
+
+pgAdmin 4 (9.19, bundled psycopg 3.3.6) was verified in web mode: in
+the browser UI (connect, Object Explorer, SQL and Properties tabs, Query Tool,
+View/Edit Data cell edit and save) and through the same REST
+endpoints that the UI calls (every node and property of the database, schemas,
+tables, columns, constraints, indexes and roles, the SQL tabs, the Query Tool,
+and View/Edit Data with insert / update / delete), as SYS and as a restricted
+user. Its PostgreSQL 17 SQL templates use recursive and correlated queries
+that the virtual `pg_catalog` cannot evaluate, so they are recognized by
+fingerprints (`catalog_pgadmin.go`, fixtures in `testdata/pgadmin/`) and
+answered from Machbase metadata.
+
+- Connection: the connection script (`SET DateStyle`, `SET
+  client_min_messages`, `set_config('bytea_output', ...)`, `SET
+  client_encoding`) is a listener-answered batch, see
+  [Authentication and session parameters](#authentication-and-session-parameters).
+  The database `machbase` has OID 1073741823, above pgAdmin's system object
+  limit, so it is listed.
+- View/Edit Data needs a primary key and saves new rows with `INSERT ...
+  RETURNING`, see [INSERT ... RETURNING](#insert--returning). Edits are sent
+  in a transaction, so as with Beekeeper only TRANSACTION tables with a
+  `PRIMARY KEY` can be edited.
+- Query Tool: one statement per execution. A script with several Machbase
+  statements is rejected with `0A000`; run the statements one by one.
+- Tables of another owner must be qualified (`sys.t`) in the Query Tool.
+- Machbase table ids are small, so pgAdmin shows primary key constraints of
+  tables with an OID below 16384 as system objects (only a display detail).
+- The "rows affected" message of pgAdmin may show an unexpected count.
 
 ## Driver compatibility
 
@@ -345,6 +485,9 @@ domain over `text`, so pass `str` values), and so is the argument inlining of
 | psql 14 | Verified (queries, meta-commands above) |
 | Npgsql 8.0 (.NET) | Verified with `Server Compatibility Mode=NoTypeLoading` (params, types, prepare, batch, transactions, binary COPY import, text COPY export, pool) |
 | Grafana 11.6 PostgreSQL data source | Verified (health check, time series and table queries) |
+| DBeaver 26.3 | Verified (GUI: navigator, DDL / Data tabs, SQL editor, indexes, constraints, grid edit) |
+| Beekeeper Studio 6.3.5 | Verified (GUI: connection, entities, data, View Structure, query, grid edit; catalog/data/edit SQL replay) |
+| pgAdmin 4 9.19 | Verified (Object Explorer, properties / SQL tabs, Query Tool, View/Edit Data with GUI edit); see SQL IDE compatibility |
 
 Npgsql loads the server types at startup with a multi-statement `pg_type`
 query, which the listener rejects. Add `Server Compatibility Mode=NoTypeLoading`
@@ -447,11 +590,16 @@ Server memory stays flat while streaming results.
 - No SCRAM authentication, protocol 3.2, or `SCROLL` cursors.
 - `psql` meta-commands other than those in [Catalog support](#catalog-support)
   are not supported. Only the `pg_catalog` relations and query forms listed in
-  [Catalog support](#catalog-support) are emulated; other GUI tools (pgAdmin,
-  DataGrip) are not verified.
+  [Catalog support](#catalog-support) are emulated. See
+  [SQL IDE compatibility](#sql-ide-compatibility) for the verified scope
+  (DBeaver, Beekeeper Studio, pgAdmin 4); DataGrip is outside the
+  validation scope.
 - `search_path` cannot select another owner's schema; qualify such tables
   (`bob.t`).
-- A simple query with several non-control statements is rejected.
+- A simple query with several statements is rejected unless the listener
+  answers every statement (session control and recognized catalog queries).
+- `INSERT ... RETURNING` is emulated only for single-row `VALUES` whose
+  returned columns are literals or parameters.
 - `to_sql` creates TRANSACTION tables only, and only with the column types
   listed in [Client examples](#client-examples).
 - Machbase `APPEND` is exposed only through `COPY FROM STDIN`.

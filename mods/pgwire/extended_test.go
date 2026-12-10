@@ -649,6 +649,48 @@ func TestSystemCatalogQuery(t *testing.T) {
 	}
 }
 
+func TestSystemCatalogAggregate(t *testing.T) {
+	tests := []struct {
+		sql  string
+		cols []string
+		row  []any // nil: no single aggregate row
+	}{
+		{"SELECT COUNT(*) FROM pg_catalog.pg_extension WHERE extname IN ('edb_job_scheduler', 'dbms_scheduler')",
+			[]string{"count"}, []any{int64(0)}},
+		{"select pg_catalog.count(e.oid)::int as n, max(extname) m, sum(x) from pg_extension e",
+			[]string{"n", "m", "sum"}, []any{int64(0), nil, nil}},
+		{"select count(*) from pg_extension group by extname", []string{"count"}, nil},
+		{"select count(*), extname from pg_extension", []string{"count", "extname"}, nil},
+		{"select count(*) + 1 from pg_extension", []string{"count"}, nil},
+		{"select count(a)(b) from pg_extension", []string{"count"}, nil},
+	}
+	for _, tc := range tests {
+		cat := matchCatalog(tokenize(tc.sql))
+		require.NotNil(t, cat, tc.sql)
+		var names []string
+		for _, c := range cat.cols {
+			names = append(names, c.Name)
+		}
+		require.Equal(t, tc.cols, names, tc.sql)
+		res, perr := cat.run(nil, nil)
+		require.Nil(t, perr)
+		var rows [][]any
+		for {
+			row, err := res.Next(context.Background())
+			require.NoError(t, err)
+			if row == nil {
+				break
+			}
+			rows = append(rows, row)
+		}
+		if tc.row == nil {
+			require.Empty(t, rows, tc.sql)
+		} else {
+			require.Equal(t, [][]any{tc.row}, rows, tc.sql)
+		}
+	}
+}
+
 func TestCancelRequest(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})

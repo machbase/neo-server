@@ -292,6 +292,17 @@ func compareValues(a, b any) int {
 	case b == nil:
 		return -1
 	}
+	// A boolean compares with a boolean literal or parameter text, e.g.
+	// "datistemplate = $1" bound to the text "false".
+	if _, ok := a.(bool); ok {
+		if v := vbool(b); v != nil {
+			b = v
+		}
+	} else if _, ok := b.(bool); ok {
+		if v := vbool(a); v != nil {
+			a = v
+		}
+	}
 	if x, ok := vnum(a); ok {
 		if y, ok := vnum(b); ok {
 			switch {
@@ -362,6 +373,11 @@ func (vc *vcatRun) eval(e *vexpr, row vrow) any {
 		case "regclass":
 			if oid, ok := regclassOids[strings.TrimPrefix(s, "pg_catalog.")]; ok {
 				return oid
+			}
+			if snap, perr := vc.snapshot(); perr == nil {
+				if t, ok := snap.findTable(vc.s.currentSchema(), s); ok {
+					return uint32(t.id)
+				}
 			}
 		case "regproc":
 			return strings.TrimPrefix(s, "pg_catalog.")

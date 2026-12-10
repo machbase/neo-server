@@ -19,6 +19,9 @@ type catalogQuery struct {
 	// paramOIDs, when set, are the parameter types reported to the client
 	// instead of the defaults of catalogParamOIDs.
 	paramOIDs []uint32
+	// fallback marks the empty answer of an unrecognized system catalog
+	// query (systemCatalogQuery).
+	fallback bool
 }
 
 // joinTokens joins the normalized token values with single spaces.
@@ -33,8 +36,16 @@ func joinTokens(toks []token) string {
 // matchCatalog recognizes the supported catalog queries.
 func matchCatalog(toks []token) *catalogQuery {
 	toks = trimSemicolon(toks)
+	if inner, ok := unwrapParens(toks); ok {
+		// "(SELECT ...)", e.g. the default privileges query of pgAdmin.
+		return matchCatalog(inner)
+	}
 	if len(toks) >= 4 && toks[0].Kind == tokWord && toks[0].Value == "with" {
-		if cq := matchAsyncpgTypes(joinTokens(toks)); cq != nil {
+		q := joinTokens(toks)
+		if cq := matchAsyncpgTypes(q); cq != nil {
+			return cq
+		}
+		if cq := matchPgAdmin(toks, q); cq != nil {
 			return cq
 		}
 		return systemCatalogQuery(toks)
@@ -157,6 +168,12 @@ func matchCatalog(toks []token) *catalogQuery {
 			},
 		}
 	}
+	if cq := matchPgAdmin(toks, q); cq != nil {
+		return cq
+	}
+	if cq := matchBeekeeper(toks, q); cq != nil {
+		return cq
+	}
 	if cq := matchDefinitionFunc(toks); cq != nil {
 		return cq
 	}
@@ -199,11 +216,139 @@ var pgSystemRelations = map[string]bool{
 // GUI tools send many such queries for types, extensions, roles, etc. and
 // tolerate empty answers, while Machbase would fail with a syntax error.
 // All columns are text and named after the select list.
+// unwrapParens returns the tokens inside the parentheses that enclose the
+// whole statement.
+func unwrapParens(toks []token) ([]token, bool) {
+	if len(toks) < 2 || toks[0].Kind != tokPunct || toks[0].Value != "(" {
+		return nil, false
+	}
+	depth := 0
+	for i, t := range toks {
+		if t.Kind != tokPunct {
+			continue
+		}
+		switch t.Value {
+		case "(":
+			depth++
+		case ")":
+			depth--
+			if depth == 0 {
+				return toks[1:i], i == len(toks)-1
+			}
+		}
+	}
+	return nil, false
+}
+
 func systemCatalogQuery(toks []token) *catalogQuery {
 	if !readsSystemCatalog(toks) {
 		return nil
 	}
-	return emptyCatalog(selectListNames(toks)...)
+	if cq := aggregateCatalog(toks); cq != nil {
+		return cq
+	}
+	cq := emptyCatalog(selectListNames(toks)...)
+	cq.fallback = true
+	return cq
+}
+
+// aggregateCatalog answers a system catalog SELECT whose list has only
+// aggregate calls and no GROUP BY. Over the empty catalog PostgreSQL still
+// returns one row: count() is 0 and the other aggregates are NULL. pgAdmin,
+// for example, converts "SELECT COUNT(*) FROM pg_catalog.pg_extension ..."
+// with int() and fails on a missing row.
+func aggregateCatalog(toks []token) *catalogQuery {
+	items, ok := selectListItems(toks)
+	if !ok || len(items) == 0 || hasTopLevelGroupBy(toks) {
+		return nil
+	}
+	cols := make([]Column, len(items))
+	row := make([]any, len(items))
+	for i, item := range items {
+		fn, ok := aggregateCall(item)
+		if !ok {
+			return nil
+		}
+		name := columnItemName(item)
+		if fn == "count" {
+			cols[i] = Column{Name: name, OID: oidInt8}
+			row[i] = int64(0)
+		} else {
+			cols[i] = textColumn(name)
+		}
+	}
+	return &catalogQuery{
+		cols:     cols,
+		fallback: true,
+		run: func(s *session, params []any) (Result, *pgError) {
+			return newStaticResult(cols, row), nil
+		},
+	}
+}
+
+var aggregateFuncs = map[string]bool{
+	"count": true, "sum": true, "min": true, "max": true, "avg": true,
+	"array_agg": true, "string_agg": true, "json_agg": true, "jsonb_agg": true,
+	"bool_and": true, "bool_or": true, "every": true,
+}
+
+// aggregateCall reports whether a select list item is a single aggregate
+// call, optionally cast and aliased, and returns the function name.
+func aggregateCall(item []token) (string, bool) {
+	n := len(item)
+	if n >= 2 && (item[n-1].Kind == tokWord || item[n-1].Kind == tokIdent) {
+		if prev := item[n-2]; prev.Kind == tokWord && prev.Value == "as" {
+			n -= 2
+		} else if prev.Kind == tokPunct && prev.Value == ")" {
+			n--
+		}
+	}
+	for n >= 3 && item[n-2].Kind == tokPunct && item[n-2].Value == "::" {
+		n -= 2
+	}
+	start := 0
+	if n >= 3 && item[0].Kind == tokWord && item[0].Value == "pg_catalog" && item[1].Kind == tokPunct && item[1].Value == "." {
+		start = 2
+	}
+	if n-start < 3 || item[start].Kind != tokWord || !aggregateFuncs[item[start].Value] ||
+		item[start+1].Kind != tokPunct || item[start+1].Value != "(" {
+		return "", false
+	}
+	depth := 0
+	for i := start + 1; i < n; i++ {
+		if item[i].Kind != tokPunct {
+			continue
+		}
+		switch item[i].Value {
+		case "(":
+			depth++
+		case ")":
+			depth--
+			if depth == 0 && i != n-1 {
+				return "", false
+			}
+		}
+	}
+	return item[start].Value, depth == 0
+}
+
+func hasTopLevelGroupBy(toks []token) bool {
+	depth := 0
+	for i, t := range toks {
+		if t.Kind == tokPunct {
+			switch t.Value {
+			case "(":
+				depth++
+			case ")":
+				depth--
+			}
+			continue
+		}
+		if depth == 0 && t.Kind == tokWord && t.Value == "group" && i+1 < len(toks) && toks[i+1].Value == "by" {
+			return true
+		}
+	}
+	return false
 }
 
 func readsSystemCatalog(toks []token) bool {
@@ -226,6 +371,19 @@ func readsSystemCatalog(toks []token) bool {
 // selectListNames returns the output column names of the first top-level
 // SELECT list, following the PostgreSQL naming rules in a simplified form.
 func selectListNames(toks []token) []string {
+	items, ok := selectListItems(toks)
+	if !ok {
+		return []string{"?column?"}
+	}
+	names := make([]string, len(items))
+	for i, item := range items {
+		names[i] = columnItemName(item)
+	}
+	return names
+}
+
+// selectListItems splits the first top-level SELECT list into its items.
+func selectListItems(toks []token) ([][]token, bool) {
 	start := -1
 	depth := 0
 	for i, t := range toks {
@@ -243,12 +401,12 @@ func selectListNames(toks []token) []string {
 		}
 	}
 	if start < 0 {
-		return []string{"?column?"}
+		return nil, false
 	}
 	if start < len(toks) && toks[start].Kind == tokWord && (toks[start].Value == "distinct" || toks[start].Value == "all") {
 		start++
 	}
-	var names []string
+	var items [][]token
 	item := start
 	depth = 0
 	for i := start; i <= len(toks); i++ {
@@ -271,13 +429,13 @@ func selectListNames(toks []token) []string {
 				continue
 			}
 		}
-		names = append(names, columnItemName(toks[item:i]))
+		items = append(items, toks[item:i])
 		item = i + 1
 		if i == len(toks) || toks[i].Kind == tokWord {
 			break
 		}
 	}
-	return names
+	return items, true
 }
 
 var selectListEnd = map[string]bool{

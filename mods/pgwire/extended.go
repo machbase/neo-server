@@ -56,6 +56,7 @@ type prepStmt struct {
 	ctl  control // DECLARE options for stmtDeclare
 	cat  *catalogQuery
 	copy *copyStmt
+	ret  *insertReturning // emulated INSERT ... RETURNING
 
 	prep      Prepared
 	positions []int // Machbase parameter -> PG parameter index
@@ -205,6 +206,12 @@ func (s *session) handleParse(m *pgproto3.Parse) *pgError {
 				// DDL is executed at Execute time, outside an engine
 				// transaction if needed.
 				st.kind, st.sql = stmtDDL, rewriteCreateTable(st.sql, st.toks)
+			} else if ir := parseInsertReturning(st.sql, st.toks); ir != nil {
+				st.kind, st.ret = stmtEngine, ir
+				if perr := s.prepareEngine(st, ir.sql); perr != nil {
+					return perr
+				}
+				ir.resolve(st.paramOIDs)
 			} else {
 				st.kind = stmtEngine
 				if perr := s.prepareEngine(st, st.sql); perr != nil {
@@ -310,6 +317,9 @@ func (s *session) prepareEngine(st *prepStmt, sql string) *pgError {
 func (s *session) stmtColumns(st *prepStmt) ([]Column, *pgError) {
 	switch st.kind {
 	case stmtEngine:
+		if st.ret != nil {
+			return st.ret.cols, nil
+		}
 		if st.prep != nil && st.prep.IsSelect() {
 			return st.prep.Columns(), nil
 		}
@@ -588,7 +598,12 @@ func (s *session) startPortal(p *portal) *pgError {
 			return nil
 		}
 		tag := s.completionTag(res, st.toks)
+		n := res.RowsAffected()
 		res.Close()
+		if st.ret != nil && st.kind == stmtEngine {
+			p.res, p.tag = st.ret.result(p.params, n), tag
+			return nil
+		}
 		finish(tag)
 	}
 	return nil

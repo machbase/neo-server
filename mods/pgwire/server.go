@@ -265,6 +265,32 @@ func (s *Server) cancel(pid uint32, secret []byte) {
 	}()
 }
 
+// cancelBackend handles pg_cancel_backend(pid) of the session from: the
+// statement of the session pid is canceled when it belongs to the same user,
+// or from is SYS. It reports whether the session was found and allowed.
+func (s *Server) cancelBackend(pid uint32, from *session) bool {
+	s.mu.Lock()
+	var target *session
+	for sess := range s.sessions {
+		if sess.pid != 0 && sess.pid == pid {
+			target = sess
+			break
+		}
+	}
+	if target == nil || s.closed || target.dbUser == "" ||
+		target.dbUser != from.dbUser && from.dbUser != "SYS" {
+		s.mu.Unlock()
+		return false
+	}
+	s.wg.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer s.wg.Done()
+		target.cancelRunning()
+	}()
+	return true
+}
+
 // databaseAllowed reports whether a startup database name is accepted.
 func (s *Server) databaseAllowed(database, user string) bool {
 	if database == "" || strings.EqualFold(database, user) {

@@ -561,6 +561,9 @@ func (s *session) sendError(perr *pgError) {
 }
 
 func (s *session) sendNotice(code, msg string) {
+	if !s.params.noticeAllowed(severityWarning) {
+		return
+	}
 	s.be.Send(&pgproto3.NoticeResponse{
 		Severity:            severityWarning,
 		SeverityUnlocalized: severityWarning,
@@ -668,9 +671,11 @@ func (s *session) handleQuery(sql string) error {
 	switch {
 	case len(stmts) == 0:
 		s.be.Send(&pgproto3.EmptyQueryResponse{})
-	case len(stmts) > 1 && s.allControl(stmts):
-		// Scripts of session control statements only, such as the
-		// connection reset of asyncpg pools, run one by one.
+	case len(stmts) > 1 && s.allListenerAnswered(stmts):
+		// Scripts that the listener answers without Machbase, such as the
+		// connection reset of asyncpg pools or the connection setup of
+		// pgAdmin, run one by one. Nothing reaches Machbase, so splitting
+		// cannot differ from how Machbase would parse the script.
 		for _, stmt := range stmts {
 			if perr := s.execStatement(stmt); perr != nil {
 				if perr.Fatal {
@@ -711,14 +716,27 @@ func isNpgsqlTypeLoading(stmts []string) bool {
 		strings.Contains(strings.ToLower(stmts[1]), "pg_type")
 }
 
-// allControl reports whether every statement is a control statement that
-// the listener handles itself.
-func (s *session) allControl(stmts []string) bool {
+// allListenerAnswered reports whether every statement is answered by the
+// listener itself: a control statement other than DECLARE (whose query may
+// run on Machbase), or a recognized catalog query without parameters.
+// Transaction control sends only fixed statements to Machbase. The empty
+// answer of an unrecognized system catalog query does not count, so that a
+// batch cannot hide unsupported queries.
+func (s *session) allListenerAnswered(stmts []string) bool {
 	for _, stmt := range stmts {
-		ctl := s.parseControl(tokenize(strings.TrimSpace(stmt)))
+		toks := tokenize(strings.TrimSpace(stmt))
+		ctl := s.parseControl(toks)
 		switch ctl.kind {
-		case ctlNone, ctlDeclare:
+		case ctlDeclare:
 			return false
+		case ctlNone:
+			cat := matchCatalog(toks)
+			if cat == nil || cat.fallback {
+				return false
+			}
+			if ph, perr := rewritePlaceholders(stmt); perr != nil || ph.numParams > 0 {
+				return false
+			}
 		}
 	}
 	return true
@@ -878,17 +896,9 @@ func (s *session) execControl(ctl control, sql string) (Result, string, *pgError
 		s.savepoints = s.savepoints[:i+1]
 		s.tx = txActive
 	case ctlSet:
-		if strings.EqualFold(ctl.name, "search_path") {
-			if perr := s.setSearchPath(ctl.value); perr != nil {
-				return nil, "", perr
-			}
-			break
+		if perr := s.setParam(ctl.name, ctl.value); perr != nil {
+			return nil, "", perr
 		}
-		name, err := s.params.setParam(ctl.name, ctl.value)
-		if err != nil {
-			return nil, "", toPgError(err)
-		}
-		s.reportParam(name)
 	case ctlReset:
 		if perr := s.resetParam(ctl.name); perr != nil {
 			return nil, "", perr
@@ -903,6 +913,13 @@ func (s *session) execControl(ctl control, sql string) (Result, string, *pgError
 		}
 		return newStaticResult([]Column{textColumn(showColumnName(ctl.name))}, []any{v}), ctl.tag, nil
 	case ctlSelectValue:
+		if ctl.setConfig {
+			if perr := s.setParam(ctl.name, ctl.value); perr != nil {
+				return nil, "", perr
+			}
+			ctl.text, _ = s.paramValue(ctl.name)
+		}
+		s.runCancels(&ctl)
 		cols, vals := ctl.selectValue()
 		return newStaticResult(cols, vals), ctl.tag, nil
 	case ctlDeallocate:
@@ -968,6 +985,19 @@ func (s *session) findSavepoint(name string) int {
 	return -1
 }
 
+// setParam applies "SET name = value" or "set_config(name, value, false)".
+func (s *session) setParam(name, value string) *pgError {
+	if strings.EqualFold(name, "search_path") {
+		return s.setSearchPath(value)
+	}
+	reported, err := s.params.setParam(name, value)
+	if err != nil {
+		return toPgError(err)
+	}
+	s.reportParam(reported)
+	return nil
+}
+
 func (s *session) reportParam(name string) {
 	if name == "" {
 		return
@@ -997,8 +1027,11 @@ func (s *session) resetParam(name string) *pgError {
 	case "search_path":
 		s.params.searchPath = ""
 		return nil
+	case "client_min_messages":
+		s.params.clientMinMsgs = defaultClientMinMessages
+		return nil
 	case "client_encoding", "datestyle", "intervalstyle", "standard_conforming_strings",
-		"lock_timeout", "idle_in_transaction_session_timeout":
+		"lock_timeout", "idle_in_transaction_session_timeout", "bytea_output":
 	default:
 		return newError(codeFeatureNotSupported, "parameter %q is not supported", name)
 	}
@@ -1007,6 +1040,9 @@ func (s *session) resetParam(name string) *pgError {
 }
 
 func (s *session) execEngine(sql string, toks []token) *pgError {
+	if ir := parseInsertReturning(sql, toks); ir != nil && ir.literal() {
+		return s.execInsertReturning(ir, toks)
+	}
 	res, err := s.db.Exec(context.Background(), sql)
 	if err != nil {
 		if s.tx != txIdle && !isReadOnlyStatement(toks) {
@@ -1103,6 +1139,16 @@ func (s *session) setRunning(v bool) {
 				s.cancelLocked()
 			})
 		}
+	}
+}
+
+// runCancels runs the pg_cancel_backend() calls of a value SELECT.
+func (s *session) runCancels(ctl *control) {
+	if ctl.cancel != nil {
+		ctl.canceled = s.srv.cancelBackend(*ctl.cancel, s)
+	}
+	for i := range ctl.more {
+		s.runCancels(&ctl.more[i])
 	}
 }
 
