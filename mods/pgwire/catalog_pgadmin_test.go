@@ -16,10 +16,12 @@ func pgAdminSQL(t *testing.T, name string, repl ...string) string {
 	t.Helper()
 	b, err := os.ReadFile("testdata/pgadmin/" + name + ".sql")
 	require.NoError(t, err)
+	// Git may check out fixtures with CRLF (Windows); tests replace "...\n" fragments.
+	sql := strings.ReplaceAll(string(b), "\r\n", "\n")
 	// The first matching pair wins, so repl overrides the defaults.
 	r := strings.NewReplacer(append(repl, "{tid}", "31", "{idx}", "32", "{schema}", "1073741825",
 		"{rel}", "tx", "{nsp}", "sys")...)
-	return strings.TrimSpace(r.Replace(string(b)))
+	return strings.TrimSpace(r.Replace(sql))
 }
 
 func TestPgAdminConnectionQueries(t *testing.T) {

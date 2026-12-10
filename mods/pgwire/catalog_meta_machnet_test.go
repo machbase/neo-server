@@ -55,7 +55,7 @@ func metaSQL(t *testing.T, name string, repl ...string) string {
 	t.Helper()
 	b, err := os.ReadFile("testdata/meta/" + name + ".sql")
 	require.NoError(t, err)
-	return strings.NewReplacer(repl...).Replace(string(b))
+	return strings.NewReplacer(repl...).Replace(strings.ReplaceAll(string(b), "\r\n", "\n"))
 }
 
 // TestMachnetMetadata replays the metadata queries captured from pgJDBC
