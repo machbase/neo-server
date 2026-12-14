@@ -452,11 +452,15 @@ func (s *session) copyFrom(cs *copyStmt) (string, *pgError) {
 			names[i] = strings.ToUpper(c.Name)
 		}
 	}
-	db, err := s.srv.cfg.Connector(ctx, s.dbUser, s.password)
-	if err != nil {
-		return "", toPgError(err)
+	// Without reusable credentials the session owns the APPEND handle.
+	db := s.db
+	if s.cancelMode == cancelLegacy {
+		db, err = s.srv.cfg.Connector(ctx, s.dbUser, s.legacyPassword)
+		if err != nil {
+			return "", toPgError(err)
+		}
+		defer db.Close()
 	}
-	defer db.Close()
 	app, err := db.Append(ctx, cs.appendTable, names)
 	if err != nil {
 		return "", toPgError(err)
@@ -482,7 +486,7 @@ func (s *session) copyFrom(cs *copyStmt) (string, *pgError) {
 		if s.armReadDeadline() {
 			return "", newFatal(codeAdminShutdown, "terminating connection due to administrator command")
 		}
-		msg, err := s.be.Receive()
+		msg, err := s.receiveFrontend()
 		if err != nil {
 			var tooLong *pgproto3.ExceededMaxBodyLenErr
 			if errors.As(err, &tooLong) {

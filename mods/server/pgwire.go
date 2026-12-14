@@ -30,6 +30,8 @@ type PgWireConfig struct {
 	// AllowInsecureRemote allows cleartext passwords from non-loopback
 	// clients without TLS.
 	AllowInsecureRemote bool
+	// AllowLegacyCancel permits retaining credentials only for older engines.
+	AllowLegacyCancel bool
 	// Databases lists accepted database names in addition to the user name.
 	Databases []string
 	// IdleTimeout ends sessions idle outside a transaction; zero disables.
@@ -131,6 +133,7 @@ func (s *Server) startPgWireServer() error {
 		Connector:           pgwire.MachnetConnector(machHost, machPort),
 		TLSConfig:           &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
 		AllowInsecureRemote: s.PgWire.AllowInsecureRemote,
+		AllowLegacyCancel:   s.PgWire.AllowLegacyCancel,
 		MaxConns:            s.PgWire.MaxConns,
 		Databases:           s.PgWire.Databases,
 		ProductVersion:      mods.VersionString(),

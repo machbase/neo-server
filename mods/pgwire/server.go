@@ -27,6 +27,8 @@ type Config struct {
 	// AllowInsecureRemote allows cleartext passwords over non-TLS
 	// connections from non-loopback peers.
 	AllowInsecureRemote bool
+	// AllowLegacyCancel permits retaining credentials only for older engines.
+	AllowLegacyCancel bool
 	// MaxConns limits concurrent sessions; zero means the default.
 	MaxConns int
 	// Databases lists the accepted database names in addition to an empty
@@ -163,7 +165,9 @@ func (s *Server) Stop() {
 			s.wg.Add(1)
 			go func() {
 				defer s.wg.Done()
-				sess.cancelRunning()
+				if sess.activeSeq.Load() != 0 {
+					sess.cancelAndAbort()
+				}
 			}()
 		}
 		s.mu.Unlock()
@@ -257,11 +261,12 @@ func (s *Server) cancel(pid uint32, secret []byte) {
 		s.mu.Unlock()
 		return
 	}
+	seq := target.activeSeq.Load()
 	s.wg.Add(1)
 	s.mu.Unlock()
 	go func() {
 		defer s.wg.Done()
-		target.cancelRunning()
+		target.cancelGeneration(seq)
 	}()
 }
 
@@ -277,16 +282,17 @@ func (s *Server) cancelBackend(pid uint32, from *session) bool {
 			break
 		}
 	}
-	if target == nil || s.closed || target.dbUser == "" ||
+	if target == nil || s.closed || target.cancelMode == cancelUnsupported || target.dbUser == "" ||
 		target.dbUser != from.dbUser && from.dbUser != "SYS" {
 		s.mu.Unlock()
 		return false
 	}
+	seq := target.activeSeq.Load()
 	s.wg.Add(1)
 	s.mu.Unlock()
 	go func() {
 		defer s.wg.Done()
-		target.cancelRunning()
+		target.cancelGeneration(seq)
 	}()
 	return true
 }
