@@ -258,12 +258,13 @@ func startTestServer(t testing.TB, mod func(*Config)) *testServer {
 	t.Helper()
 	ts := &testServer{}
 	cfg := Config{
-		ProductVersion: "v8.0.0-test",
+		ProductVersion:    "v8.0.0-test",
+		AllowLegacyCancel: true, // Exercise the existing SQL cancellation fixture.
 		Connector: func(ctx context.Context, user, password string) (DBConn, error) {
 			if user != "SYS" || password != "manager" {
 				return nil, &DBError{Code: machbaseLoginBadPasswordCode, Message: "invalid password"}
 			}
-			db := &fakeDB{alive: true, exec: defaultExec}
+			db := &fakeDB{alive: true, sid: 1, exec: defaultExec}
 			ts.mu.Lock()
 			ts.dbs = append(ts.dbs, db)
 			ts.mu.Unlock()
