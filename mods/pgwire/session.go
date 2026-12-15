@@ -362,6 +362,13 @@ func (s *session) startup() (bool, error) {
 		return false, s.fatal(newFatal(codeConnectionFailure, "could not connect to Machbase: %v", err))
 	}
 	s.db = db
+	if s.nativeSession() {
+		for _, sql := range []string{"ALTER SESSION SET STANDARD_CONFORMING_STRINGS=ON", "ALTER SESSION SET DETAILED_ERRORS=ON"} {
+			if perr := s.execEngineSilent(sql); perr != nil {
+				return false, s.fatal(newFatal(perr.Code, "%s", perr.Message))
+			}
+		}
+	}
 	if perr := s.syncEngineZone(s.params.loc); perr != nil {
 		return false, s.fatal(newFatal(perr.Code, "%s", perr.Message))
 	}
@@ -895,6 +902,13 @@ func (s *session) execControl(ctl control, sql string) (Result, string, *pgError
 		if s.tx == txIdle {
 			return nil, "", newError(codeNoActiveSQLTransaction, "SAVEPOINT can only be used in transaction blocks")
 		}
+		// Keep PG identifier semantics (including shadowed and quoted names)
+		// independent of the engine's identifier case and length rules.
+		if s.nativeSession() {
+			if e := s.execEngineSilent("SAVEPOINT pgwire_sp_" + strconv.Itoa(len(s.savepoints))); e != nil {
+				return nil, "", e
+			}
+		}
 		s.savepoints = append(s.savepoints, savepoint{name: ctl.name, writes: s.writes})
 	case ctlRelease:
 		if s.tx == txIdle {
@@ -903,6 +917,11 @@ func (s *session) execControl(ctl control, sql string) (Result, string, *pgError
 		i := s.findSavepoint(ctl.name)
 		if i < 0 {
 			return nil, "", newError(codeInvalidSavepointSpec, "savepoint %q does not exist", ctl.name)
+		}
+		if s.nativeSession() {
+			if e := s.execEngineSilent("RELEASE SAVEPOINT pgwire_sp_" + strconv.Itoa(i)); e != nil {
+				return nil, "", e
+			}
 		}
 		s.savepoints = s.savepoints[:i]
 	case ctlRollbackTo:
@@ -913,7 +932,12 @@ func (s *session) execControl(ctl control, sql string) (Result, string, *pgError
 		if i < 0 {
 			return nil, "", newError(codeInvalidSavepointSpec, "savepoint %q does not exist", ctl.name)
 		}
-		if s.writes > s.savepoints[i].writes {
+		if s.nativeSession() {
+			if e := s.execEngineSilent("ROLLBACK TO SAVEPOINT pgwire_sp_" + strconv.Itoa(i)); e != nil {
+				return nil, "", e
+			}
+			s.writes = s.savepoints[i].writes
+		} else if s.writes > s.savepoints[i].writes {
 			perr := newError(codeFeatureNotSupported,
 				"ROLLBACK TO SAVEPOINT is not supported after statements that may modify data")
 			perr.Hint = "Roll back the whole transaction."
@@ -1097,7 +1121,7 @@ func (s *session) execEngine(sql string, toks []token) *pgError {
 	if ir := parseInsertReturning(sql, toks); ir != nil && ir.literal() {
 		return s.execInsertReturning(ir, toks)
 	}
-	res, err := s.db.Exec(context.Background(), sql)
+	res, err := s.execInput(sql, toks)
 	if err != nil {
 		if s.tx != txIdle && !isReadOnlyStatement(toks) {
 			s.writes++

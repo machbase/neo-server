@@ -7,10 +7,10 @@ connection.
 
 > **Principle: the SQL dialect is Machbase SQL.**
 > The goal is to reuse existing PostgreSQL drivers, not to emulate PostgreSQL SQL.
-> Statements are forwarded to Machbase as written. PostgreSQL-only syntax
-> (`RETURNING`, `ON CONFLICT`, `::type` casts in user queries, `SERIAL`, ...) is
-> not translated. Only the small set of driver bootstrap / reflection queries
-> that drivers issue on their own is answered by the listener.
+> Queries use Machbase SQL. The listener handles client startup and
+> metadata, selected CREATE TABLE type names, typed parameters and the
+> single-row RETURNING form described below. General PostgreSQL syntax
+> such as ON CONFLICT, SERIAL and arbitrary ::type casts is unsupported.
 
 Machbase `APPEND` is available through `COPY ... FROM STDIN` (see [COPY](#copy-bulk-load-and-export))
 and through neo-client / native APIs.
@@ -80,6 +80,13 @@ TLS uses the server certificate of machbase-neo. Only protocol 3.0 is supported.
   `"$user"`, the login user name (case-insensitive, quoted or not), or
   `public` (an alias of the login user's schema); additional entries after it
   are accepted and ignored. Other values fail with `0A000`.
+- On native 4.0.5 the listener enables standard conforming strings and
+  detailed engine diagnostics before accepting queries. Use `E'...'` for
+  escaped literals. The listener requires standard conforming strings to stay
+  on. `SET TIME ZONE` and `ALTER SESSION SET TIMEZONE='Asia/Seoul'` update
+  the engine and the reported session zone together. Resetting the zone
+  restores UTC. Errors carry the engine SQLSTATE and character position when
+  available. DETAIL preserves the numeric code, column and parameter numbers.
 - When the engine supports native cancellation, `statement_timeout` is supported (startup parameter, `SET`, `RESET`,
   `SHOW`). A bare number is milliseconds; units `us`, `ms`, `s`, `min`, `h`,
   `d` are accepted. A statement (including COPY) running longer is canceled
@@ -115,16 +122,35 @@ TLS uses the server certificate of machbase-neo. Only protocol 3.0 is supported.
 
 `?` inside string literals, quoted identifiers, and comments is left untouched.
 
+For native 4.0.5, bind concrete types for parameters with no SQL context.
+For example, two JDBC setInt calls on `SELECT ? + ?` return an int8 result.
+Use setNull with a specific type for a typed NULL. Unresolved NULL inputs
+can produce `42P18`. Prefer the default extended query mode for typed binds.
+
+Empty VARCHAR and binary binds remain distinct from NULL. A storage type
+that cannot represent an empty value can return error 2233. In simple mode
+a direct empty string in INSERT VALUES or an UPDATE assignment is sent as
+an empty bind. Use SQL NULL explicitly to store a null value. COPY follows
+the separate APPEND rules below.
+
 ## INSERT ... RETURNING
 
-Machbase has no `RETURNING` clause. The listener emulates it for the form
-that GUI grids send: `INSERT INTO t (cols) VALUES (one row) RETURNING col
-[, col ...]`, where every returned column is given in the `VALUES` list as a
-literal or a `$n` parameter (casts allowed). The `INSERT` runs on the engine
-without `RETURNING` and the listener returns the inserted values (no row when
-nothing was inserted). Other forms, e.g. multi-row `VALUES`, `INSERT ...
-SELECT`, `RETURNING *`, or a column filled by a default, are passed to the
-engine unchanged and fail there.
+Use a single VALUES row on a TRANSACTION table and supply every
+primary key column as a literal or bound parameter. The listener checks
+the key before writing and reads the stored row with that key in the same
+transaction. It returns the engine column types and values after conversion.
+In autocommit mode it commits only after successfully reading the row.
+The user needs permission to read the requested columns.
+
+```sql
+CREATE TABLE event_sample (id INTEGER PRIMARY KEY, t TIME(3));
+INSERT INTO event_sample (id,t) VALUES (1,'12:34:56.123789') RETURNING t;
+-- 12:34:56.124
+```
+
+When there is no safe row key, the listener rejects the request before
+inserting. Multi-row statements, RETURNING *, arbitrary output expressions
+and default-generated columns are outside this form.
 
 ## Transactions
 
@@ -135,9 +161,10 @@ block fail with "LOG writes require auto-commit" (2387), and writes to TAG /
 LOOKUP / VOLATILE tables fail with 2388. The listener tracks the
 PostgreSQL transaction status (idle / in transaction / failed): after an error
 further statements fail with `25P02`, and `COMMIT` of a failed transaction
-rolls back. `SAVEPOINT` / `RELEASE` are accepted;
-`ROLLBACK TO SAVEPOINT` fails with `0A000` once a statement that may modify
-data ran after the savepoint. Cursors without `HOLD` are closed at transaction
+rolls back. Native 4.0.5 runs SAVEPOINT, RELEASE and ROLLBACK TO on
+the engine, including after writes. On older servers the listener tracks
+savepoints locally and rejects ROLLBACK TO after a possible write with
+`0A000`. Cursors without `HOLD` are closed at transaction
 end.
 
 In autocommit mode every `INSERT` into a TRANSACTION table commits on its own,
@@ -323,26 +350,22 @@ base times and summarized values. AUTO_INCREMENT is reported as identity
 Generated PostgreSQL DDL describes the visible schema and does not encode
 Machbase-specific TAG storage options.
 
-Any other `SELECT` / `WITH` statement that reads a PostgreSQL system catalog
-(`pg_catalog.*`, `information_schema.*`, or a well-known unqualified name such
-as `pg_proc`, `pg_index`, `pg_enum` right after `FROM` / `JOIN`, also in
-subqueries) returns an empty result instead of a syntax error. The column names
-follow the select list and all columns are `text`. If the select list has
-only aggregate calls and no `GROUP BY` (`SELECT count(*) FROM
-pg_catalog.pg_extension WHERE ...`), the answer is one row, as for an empty
-table in PostgreSQL: `count` is `0` (`bigint`) and other aggregates are NULL.
-This lets GUI database
-tools get past their extension, role, index, and constraint lookups.
+COUNT(*) over a supported virtual catalog uses the same filters and
+visibility rules as its rows. The listener retains empty answers for known
+introspection probes such as pg_extension and pg_enum. Unrecognized
+catalog queries and unsupported combinations of application data and system
+catalogs can return `0A000`. A metadata read failure propagates to the
+client instead of indicating that the table has no indexes.
 
 `information_schema.tables` and `information_schema.columns` are answered
 from Machbase metadata for single-table queries (`SELECT` list of columns or
 `*`, optional alias, `quote_ident(col)`, `WHERE` with `AND`-combined `=`,
 `<>`, `LIKE`, `IN (...)` on literals or parameters, `LIMIT`). This is what
 the Grafana query builder and many ORMs use to list tables and columns.
-Joins and other forms still return an empty result.
+Unsupported joins and predicates can return `0A000`.
 
 Metadata queries of the following clients are recognized and answered from
-Machbase metadata (verified with pgJDBC 42.7.8 and psql 14):
+Machbase metadata (verified with pgJDBC 42.7.8, 42.7.14 and psql 14):
 
 - JDBC `DatabaseMetaData`: `getCatalogs`, `getSchemas`, `getTables`,
   `getColumns`, `getPrimaryKeys` (row keys in declared order),
@@ -621,7 +644,7 @@ Server memory stays flat while streaming results.
 - A simple query with several statements is rejected unless the listener
   answers every statement (session control and recognized catalog queries).
 - `INSERT ... RETURNING` is emulated only for single-row `VALUES` whose
-  returned columns are literals or parameters.
+  primary key values are supplied for a TRANSACTION table.
 - `to_sql` creates TRANSACTION tables only, and only with the column types
   listed in [Client examples](#client-examples).
 - Machbase `APPEND` is exposed only through `COPY FROM STDIN`.

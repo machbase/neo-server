@@ -446,8 +446,10 @@ func matchMetadata(toks []token, q string) *catalogQuery {
 		return jdbcTables(toks, q)
 	case strings.HasPrefix(q, "select * from ( select current_database ( ) as current_database , n . nspname , c . relname , a . attname , a . atttypid ,"):
 		return jdbcColumns(toks)
+	case strings.HasPrefix(q, "select tmp . table_cat as TABLE_CAT , tmp . table_schem as TABLE_SCHEM ,") && strings.Contains(q, "join pg_catalog . pg_index i on") && strings.Contains(q, "tmp . ordinal_position as ORDINAL_POSITION"):
+		return jdbcIndexInfo(toks, q)
 	case strings.HasPrefix(q, "select result . table_cat as TABLE_CAT , result . table_schem as TABLE_SCHEM , result . table_name as TABLE_NAME , result . column_name as COLUMN_NAME , result . key_seq as KEY_SEQ , result . pk_name as PK_NAME ") &&
-		strings.Contains(q, " i . indisprimary "):
+		(strings.Contains(q, " i . indisprimary ") || strings.Contains(q, " where con . contype = p ")):
 		// pgJDBC getPrimaryKeys()
 		return primaryKeyQuery(toks, map[string]uint32{"key_seq": oidInt2})
 	case strings.HasPrefix(q, "select a . attname , a . atttypid , atttypmod from pg_catalog . pg_class ct join pg_catalog . pg_attribute a ") &&
@@ -608,7 +610,11 @@ func primaryKeyQuery(toks []token, types map[string]uint32) *catalogQuery {
 		// A composite key can use a different order from the table definition.
 		keys := map[int64]indexInfo{}
 		if _, explicit := s.catalogCapabilities(); explicit {
-			for _, ix := range s.loadIndexes(tables) {
+			indexes, e := s.loadIndexes(tables)
+			if e != nil {
+				return nil, e
+			}
+			for _, ix := range indexes {
 				if ix.kind == "p" {
 					keys[ix.tableID] = ix
 				}
@@ -720,7 +726,11 @@ func psqlTableInfo(toks []token) *catalogQuery {
 		if perr != nil || t == nil {
 			return nil, perr
 		}
-		hasIndex := len(s.loadIndexes([]tableInfo{*t})) > 0
+		indexes, e := s.loadIndexes([]tableInfo{*t})
+		if e != nil {
+			return nil, e
+		}
+		hasIndex := len(indexes) > 0
 		return []metaRow{{
 			"relchecks": int16(0), "relkind": "r", "relhasindex": hasIndex, "relhasrules": false,
 			"relhastriggers": false, "relrowsecurity": false, "relforcerowsecurity": false,
@@ -788,6 +798,48 @@ func psqlRoles(toks []token) *catalogQuery {
 				"rolcreatedb": false, "rolcanlogin": true, "rolconnlimit": int32(-1), "memberof": "{}",
 				"rolreplication": false, "rolbypassrls": false,
 			})
+		}
+		return rows, nil
+	})
+}
+
+// pgJDBC 42.7 getIndexInfo, with optional schema and uniqueness filters.
+func jdbcIndexInfo(toks []token, q string) *catalogQuery {
+	schema, ok1 := filterAfter(toks, "and n . nspname =", matchEqual)
+	table, ok2 := filterAfter(toks, "and ct . relname =", matchEqual)
+	if !ok1 || !ok2 || !table.set {
+		return nil
+	}
+	unique := strings.Contains(q, "and i . indisunique")
+	types := map[string]uint32{"non_unique": oidBool, "ordinal_position": oidInt2, "type": oidInt2, "cardinality": oidInt8, "pages": oidInt8}
+	return namedQuery(selectListNames(toks), types, func(s *session, params []any) ([]metaRow, *pgError) {
+		tables, e := s.tablesMatching(params, schema, table)
+		if e != nil || len(tables) == 0 {
+			return nil, e
+		}
+		indexes, e := s.loadIndexes(tables)
+		if e != nil {
+			return nil, e
+		}
+		var rows []metaRow
+		for _, t := range tables {
+			cols, e := s.tableColumns(t)
+			if e != nil {
+				return nil, e
+			}
+			for _, ix := range indexes {
+				if ix.tableID != t.id || unique && ix.kind == "" {
+					continue
+				}
+				for i, id := range ix.colIDs {
+					for _, col := range cols {
+						if col.id == id {
+							rows = append(rows, metaRow{"table_cat": s.database, "table_schem": t.schema, "table_name": pgColumnName(t.name), "non_unique": ix.kind == "", "index_name": pgColumnName(ix.name), "type": int16(3), "ordinal_position": int16(i + 1), "column_name": pgColumnName(col.name)})
+							break
+						}
+					}
+				}
+			}
 		}
 		return rows, nil
 	})

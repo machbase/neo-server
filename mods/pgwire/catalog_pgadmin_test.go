@@ -215,28 +215,21 @@ func TestParseInsertReturning(t *testing.T) {
 	ir := parse("INSERT INTO sys.txt (id,label,score) VALUES ($1::integer,$2::character varying,$3::double precision) returning id;")
 	require.NotNil(t, ir)
 	require.Equal(t, "INSERT INTO sys.txt (id,label,score) VALUES ($1::integer,$2::character varying,$3::double precision)", ir.sql)
-	require.Equal(t, []Column{{Name: "id", OID: oidInt4}}, ir.cols)
+	require.Equal(t, []Column{{Name: "id"}}, ir.cols)
 	require.False(t, ir.literal())
 
 	ir = parse(`insert into t ("Id", n, f, b, s, z) values (-3, 2.5, 'x', true, 'y'::varchar, null) returning "Id", f, n, b, s, z`)
 	require.NotNil(t, ir)
 	require.True(t, ir.literal())
-	require.Equal(t, []uint32{oidInt8, oidText, oidFloat8, oidBool, oidVarchar, oidText}, []uint32{
-		ir.cols[0].OID, ir.cols[1].OID, ir.cols[2].OID, ir.cols[3].OID, ir.cols[4].OID, ir.cols[5].OID})
-	require.Equal(t, [][]any{{int64(-3), "x", 2.5, true, "y", nil}}, drain(t, ir.result(nil, 1)))
-	require.Empty(t, drain(t, ir.result(nil, 0)))
-
+	require.Equal(t, int64(-3), ir.inputs["id"].val)
+	require.Equal(t, oidVarchar, ir.inputs["s"].oid)
 	ir = parse("insert into t (a, b) values ($2, $1) returning b")
-	ir.resolve([]uint32{oidInt8})
-	require.Equal(t, oidInt8, ir.cols[0].OID)
-	require.Equal(t, [][]any{{int64(9)}}, drain(t, ir.result([]any{int64(9), "s"}, 1)))
-	ir = parse("insert into t (a, b) values ($2, $1) returning a")
-	ir.resolve([]uint32{oidInt8})
-	require.Equal(t, oidText, ir.cols[0].OID)
+	require.Equal(t, 1, ir.inputs["a"].param)
+	require.Equal(t, 0, ir.inputs["b"].param)
+	require.Len(t, parse("insert into t values (1) returning a").positional, 1)
 
 	for _, sql := range []string{
 		"insert into t (a) values (1)",
-		"insert into t values (1) returning a",
 		"insert into t (a) values (1), (2) returning a",
 		"insert into t (a) values (now()) returning a",
 		"insert into t (a) values (1 + 2) returning a",
@@ -256,36 +249,30 @@ func TestParseInsertReturning(t *testing.T) {
 }
 
 func TestInsertReturning(t *testing.T) {
-	ts := startExecServer(t, func(sql string) (Result, error) {
-		if strings.HasPrefix(sql, "INSERT INTO t ") {
-			return &fakeResult{kind: "insert", affected: 1}, nil
-		}
-		return defaultExec(sql)
-	})
-	conn := ts.mustConnect(t)
+	ts := startMachServer(t)
+	conn := ts.pgxConnect(t, 0).PgConn()
+	_, err := execSimple(conn, "CREATE TABLE pgret(id INTEGER PRIMARY KEY,label VARCHAR(30))")
+	require.NoError(t, err)
+	defer execSimple(conn, "DROP TABLE pgret")
 
 	// Extended protocol, as pgAdmin saves a new row.
-	rr := conn.ExecParams(testCtx(t), "INSERT INTO t (id, label) VALUES ($1::integer, $2::character varying) returning id;",
+	rr := conn.ExecParams(testCtx(t), "INSERT INTO pgret (id, label) VALUES ($1::integer, $2::character varying) returning id;",
 		[][]byte{[]byte("5"), []byte("five")}, nil, nil, nil).Read()
 	require.NoError(t, rr.Err)
 	require.Equal(t, "INSERT 0 1", rr.CommandTag.String())
 	require.Equal(t, "id", string(rr.FieldDescriptions[0].Name))
 	require.Equal(t, oidInt4, rr.FieldDescriptions[0].DataTypeOID)
 	require.Equal(t, [][][]byte{{[]byte("5")}}, rr.Rows)
-	require.Contains(t, ts.lastDB().prepares, "INSERT INTO t (id, label) VALUES (?, ?)")
 
 	// Simple protocol with literals.
-	rs, err := execSimple(conn, "INSERT INTO t (id, label) VALUES (6, 'six') RETURNING label, id")
+	rs, err := execSimple(conn, "INSERT INTO pgret (id, label) VALUES (6, 'six') RETURNING label, id")
 	require.NoError(t, err)
 	require.Equal(t, "INSERT 0 1", rs[0].CommandTag.String())
 	require.Equal(t, [][][]byte{{[]byte("six"), []byte("6")}}, rs[0].Rows)
-	require.Equal(t, "INSERT INTO t (id, label) VALUES (6, 'six')", ts.lastDB().history()[len(ts.lastDB().history())-1])
 
 	// Unsupported RETURNING forms are passed to Machbase.
-	rs, err = execSimple(conn, "INSERT INTO t (id) VALUES (7) RETURNING id + 1")
-	require.NoError(t, err)
-	require.Empty(t, rs[0].FieldDescriptions)
-	require.Equal(t, "INSERT INTO t (id) VALUES (7) RETURNING id + 1", ts.lastDB().history()[len(ts.lastDB().history())-1])
+	_, err = execSimple(conn, "INSERT INTO pgret (id) VALUES (7) RETURNING id + 1")
+	require.Error(t, err)
 
 	// A failing INSERT inside a transaction block.
 	_, err = execSimple(conn, "begin")

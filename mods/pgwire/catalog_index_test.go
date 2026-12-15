@@ -225,7 +225,7 @@ func TestIndexMetadataFallback(t *testing.T) {
 	s.db = &fakeDB{alive: true, exec: func(sql string) (Result, error) {
 		switch sql {
 		case "SELECT ID, NAME, TABLE_ID, TYPE, RDB_KIND FROM M$SYS_INDEXES":
-			return nil, &DBError{Code: 2024, Message: "Column RDB_KIND does not exist."}
+			return nil, &DBError{Code: machbaseColumnNotFoundCode, Message: "Column RDB_KIND does not exist."}
 		case "SELECT ID, NAME, TABLE_ID, TYPE FROM M$SYS_INDEXES":
 			res, _ := indexExec("SELECT ID, NAME, TABLE_ID, TYPE, RDB_KIND FROM M$SYS_INDEXES")
 			fr := res.(*fakeResult)
@@ -243,18 +243,19 @@ func TestIndexMetadataFallback(t *testing.T) {
 	_, rows = vcatQuery(t, s, "select indexrelid, indisunique from pg_index where indrelid = 31 order by indexrelid")
 	require.Equal(t, [][]any{{uint32(32), false}, {uint32(34), false}}, rows)
 
-	// Unreadable index metadata means no indexes.
+	// Metadata permission errors must not look like an empty set of indexes.
 	for _, stage := range []string{"M$SYS_INDEXES", "M$SYS_INDEX_COLUMNS"} {
 		s.db = &fakeDB{alive: true, exec: func(sql string) (Result, error) {
 			if strings.Contains(sql, stage) {
-				return nil, &DBError{Code: 2024, Message: "no privilege"}
+				return nil, &DBError{Code: 2830, Message: "no privilege"}
 			}
 			return indexExec(sql)
 		}}
-		_, rows = vcatQuery(t, s, "select indexrelid from pg_index")
-		require.Empty(t, rows, stage)
-		_, rows = vcatQuery(t, s, "select relname from pg_class where relhasindex")
-		require.Empty(t, rows, stage)
+		for _, q := range []string{"select indexrelid from pg_index", "select relname from pg_class where relhasindex"} {
+			_, e := matchCatalog(tokenize(q)).run(s, nil)
+			require.NotNil(t, e, stage)
+			require.Equal(t, "42501", e.Code, stage)
+		}
 	}
 
 	// Snapshot and column failures are errors.
@@ -336,9 +337,12 @@ func TestScopedIndexMetadata(t *testing.T) {
 		return &fakeResult{kind: "select", rows: rows}, nil
 	}}}
 	tables := []tableInfo{{id: 21, databaseID: 7, typ: 6}, {id: 31, databaseID: 7, typ: 4}, {id: 33, databaseID: 7, typ: 3}}
-	indexes := s.loadIndexes(tables)
+	indexes, e := s.loadIndexes(tables)
+	require.Nil(t, e)
 	require.Len(t, indexes, 4)
-	require.Equal(t, indexes, s.loadIndexes(tables))
+	again, e := s.loadIndexes(tables)
+	require.Nil(t, e)
+	require.Equal(t, indexes, again)
 	require.NotZero(t, indexes[0].oid())
 	require.NotEqual(t, indexes[0].oid(), indexes[1].oid())
 	require.NotEqual(t, indexes[0].constraintOid(), indexes[1].constraintOid())

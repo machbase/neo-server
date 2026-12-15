@@ -3,6 +3,8 @@ package pgwire
 import (
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -68,6 +70,7 @@ type pgError struct {
 	Detail   string
 	Hint     string
 	Where    string
+	Position int32
 	// Fatal means the session must be terminated after reporting the error.
 	Fatal bool
 }
@@ -89,6 +92,7 @@ func (e *pgError) response() *pgproto3.ErrorResponse {
 		Detail:              e.Detail,
 		Hint:                e.Hint,
 		Where:               e.Where,
+		Position:            e.Position,
 	}
 }
 
@@ -117,6 +121,7 @@ func (e *DBError) Error() string {
 // Codes that cannot be classified reliably are reported as XX000 and the
 // original code is kept in DETAIL.
 var machbaseSQLState = map[int]string{
+	300: "22007", 1418: "23505", 2035: "42883", 2061: "22012", 2232: "42804", 2233: "22000", 2851: "42P18",
 	2024: "42P07", 2058: "42P07", 2082: "42710",
 	2085: "42501", 2086: "42501", 2087: "42501", 2827: "42501", 2828: "42501", 2829: "42501", 2830: "42501", 2835: "42501",
 	2857: codeActiveSQLTransaction, 2858: codeActiveSQLTransaction, 2859: codeActiveSQLTransaction, 2860: codeConnectionFailure,
@@ -151,7 +156,26 @@ func toPgError(err error) *pgError {
 		if de.Code != 0 {
 			ret.Detail = fmt.Sprintf("Machbase error code %d", de.Code)
 		}
+		ret.applyNativeDiagnostics()
 		return ret
 	}
 	return newError(codeInternalError, "%s", err.Error())
+}
+
+// Only decode a complete engine diagnostic header at the start of the message.
+var nativeHeader = regexp.MustCompile(`^\[MACHDIAG1 SQLSTATE=([0-9A-Z]{5})(?: POSITION=([1-9][0-9]{0,9}))?((?: COLUMN=[1-9][0-9]{0,9})?(?: PARAMETER=[1-9][0-9]{0,9})?)\] `)
+
+func (e *pgError) applyNativeDiagnostics() {
+	m := nativeHeader.FindStringSubmatch(e.Message)
+	if m == nil {
+		return
+	}
+	if m[1] != "HY000" && !strings.HasPrefix(m[1], "00") {
+		e.Code = m[1]
+	}
+	if n, err := strconv.ParseInt(m[2], 10, 32); err == nil {
+		e.Position = int32(n)
+	}
+	e.Detail += m[3]
+	e.Message = strings.TrimPrefix(e.Message, m[0])
 }

@@ -39,7 +39,7 @@ type Result interface {
 }
 
 // Param describes a statement parameter reported by Machbase Prepare.
-// Parameters without column context are reported as STRING.
+// Native 4.0.5 reports unresolved parameters as UNKNOWN.
 type Param struct {
 	Type      api.SqlType
 	Precision int
@@ -240,6 +240,12 @@ func (s *session) catalogCapabilities() (bool, bool) {
 		return db.catalogCapabilities()
 	}
 	return false, false
+}
+
+// Session SQL and diagnostics are available on native 4.0.5 connections.
+func (s *session) nativeSession() bool {
+	c, ok := s.db.(*machnetConn)
+	return ok && c.conn.SupportsCatalogAttributes()
 }
 
 // Keep the engine's calendar calculations in the same zone as the wire.

@@ -155,7 +155,7 @@ func (s *session) engineCommitsDDL() bool {
 }
 
 // Never roll back a client transaction on a server that owns the DDL boundary.
-// A listener-only savepoint or suspended portal is invisible to the engine.
+// Keep the guard for legacy savepoints and suspended portals.
 func (s *session) runDDLInTx(toks []token, run func() *pgError) *pgError {
 	if s.tx != txActive {
 		return run()

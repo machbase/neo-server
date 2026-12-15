@@ -218,7 +218,11 @@ func beekeeperIndexes(toks []token) *catalogQuery {
 			return nil, perr
 		}
 		var ret []metaRow
-		for _, ix := range s.loadIndexes(tables) {
+		indexes, e := s.loadIndexes(tables)
+		if e != nil {
+			return nil, e
+		}
+		for _, ix := range indexes {
 			for ti, t := range tables {
 				if ix.tableID != t.id {
 					continue

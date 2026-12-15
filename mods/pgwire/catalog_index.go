@@ -56,10 +56,10 @@ type tagProjection struct {
 
 // The META table is hidden. Only columns with an explicit user-facing
 // mapping may occur in a projected index.
-func (s *session) tagProjections(scope string, visible map[int64]tableInfo) map[int64]*tagProjection {
+func (s *session) tagProjections(scope string, visible map[int64]tableInfo) (map[int64]*tagProjection, *pgError) {
 	rows, err := s.queryRows(context.Background(), "SELECT TABLE_ID, META_TABLE_ID, COLUMN_ID, META_COLUMN_ID, COLUMN_ROLE FROM M$SYS_TAG_COLUMNS"+scope)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	ret := map[int64]*tagProjection{}
 	for _, r := range rows {
@@ -83,14 +83,14 @@ func (s *session) tagProjections(scope string, visible map[int64]tableInfo) map[
 		}
 		ret[mid].columns[mcid] = cid
 	}
-	return ret
+	return ret, nil
 }
 
 // Each snapshot is scoped to the current database. Even within it, Cluster
 // can use index ID zero for the primary indexes of several different tables.
-func (s *session) loadIndexes(tables []tableInfo) []indexInfo {
+func (s *session) loadIndexes(tables []tableInfo) ([]indexInfo, *pgError) {
 	if len(tables) == 0 {
-		return nil
+		return nil, nil
 	}
 	ctx := context.Background()
 	visible := make(map[int64]tableInfo, len(tables))
@@ -106,16 +106,20 @@ func (s *session) loadIndexes(tables []tableInfo) []indexInfo {
 	_, explicit := s.catalogCapabilities()
 	var tags map[int64]*tagProjection
 	if explicit && hasTag {
-		tags = s.tagProjections(scope, visible)
+		var e *pgError
+		tags, e = s.tagProjections(scope, visible)
+		if e != nil {
+			return nil, e
+		}
 	}
 	rows, perr := s.queryRows(ctx, "SELECT ID, NAME, TABLE_ID, TYPE, RDB_KIND FROM M$SYS_INDEXES"+scope)
 	if perr != nil {
-		if explicit {
-			return nil
+		if explicit || perr.Code != codeUndefinedColumn {
+			return nil, perr
 		}
 		rows, perr = s.queryRows(ctx, "SELECT ID, NAME, TABLE_ID, TYPE FROM M$SYS_INDEXES"+scope)
 		if perr != nil {
-			return nil
+			return nil, perr
 		}
 	}
 	type indexKey struct{ table, id int64 }
@@ -128,7 +132,7 @@ func (s *session) loadIndexes(tables []tableInfo) []indexInfo {
 	}
 	columns, perr := s.queryRows(ctx, "SELECT "+fields+" FROM M$SYS_INDEX_COLUMNS"+scope)
 	if perr != nil {
-		return nil
+		return nil, perr
 	}
 	for _, r := range columns {
 		if len(r) < 3 {
@@ -204,7 +208,7 @@ func (s *session) loadIndexes(tables []tableInfo) []indexInfo {
 		}
 	}
 	assignIndexOIDs(out, visible)
-	return out
+	return out, nil
 }
 
 // Preserve unique, nonzero native OIDs. Allocate replacements in a stable
@@ -250,7 +254,10 @@ func (vc *vcatRun) indexes() ([]indexInfo, *pgError) {
 		if perr != nil {
 			return nil, perr
 		}
-		vc.idx = vc.s.loadIndexes(snap.tables)
+		vc.idx, perr = vc.s.loadIndexes(snap.tables)
+		if perr != nil {
+			return nil, perr
+		}
 		if vc.idx == nil {
 			vc.idx = []indexInfo{}
 		}

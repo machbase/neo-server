@@ -301,7 +301,11 @@ func pgAdminIndexes(toks []token, q string) *catalogQuery {
 			return nil, perr
 		}
 		var idx []indexInfo
-		for _, ix := range s.loadIndexes(snap.tables) {
+		indexes, e := s.loadIndexes(snap.tables)
+		if e != nil {
+			return nil, e
+		}
+		for _, ix := range indexes {
 			if ix.tableID != t.id {
 				continue
 			}

@@ -23,8 +23,7 @@ const (
 )
 
 // paramOIDOf returns the OID reported in ParameterDescription for a
-// Machbase parameter. Parameters that Machbase reports as STRING, which
-// includes parameters without column context, are reported as unspecified
+// Machbase parameter. STRING and UNKNOWN are reported as unspecified
 // (0) so that drivers send values of any type, usually as text.
 func paramOIDOf(p Param) uint32 {
 	switch p.Type {
@@ -128,6 +127,13 @@ func (s *session) bindArg(idx int, v any, srcOID uint32, target Param) (BindArg,
 	mismatch := func() (BindArg, *pgError) {
 		return BindArg{}, newError(codeDatatypeMismatch,
 			"parameter $%d of type %s cannot be bound to %s", idx+1, pgValueTypeName(v), target.Type.String())
+	}
+	if target.Type == api.SqlTypeUnknown {
+		if t, ok := inputTypes[srcOID]; ok {
+			target.Type = t.typ
+		} else if v != nil {
+			target.Type = api.SqlTypeString
+		}
 	}
 	// Civil parameters are independent of the session zone. Retain the
 	// client's type when the engine did not resolve the placeholder.
