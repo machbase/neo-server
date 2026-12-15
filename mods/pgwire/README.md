@@ -146,9 +146,20 @@ which limits row-by-row loading to about 1.6k rows/s; wrap batches in
 autocommit mode (`isolation_level="AUTOCOMMIT"` in SQLAlchemy,
 `autocommit=True` in psycopg, `setAutoCommit(true)` in JDBC).
 
-DDL (`CREATE` / `DROP` / `ALTER`) inside a transaction block is run outside
-the transaction (the listener ends the engine transaction, runs the DDL, and
-starts a new one) and a NOTICE `01000` reports it; DDL is never rolled back.
+With a 4.0.5 engine, executing schema DDL, including `TRUNCATE`, `GRANT`
+and `REVOKE`, implicitly commits prior writes. The engine performs this
+commit before checking object existence and privileges. Even if a duplicate
+table or a permission error follows, the prior writes remain committed.
+A syntax error or a rejected request with an active savepoint, cursor or
+Append handle does not commit. Parse, Describe and Bind do not commit.
+
+After successful DDL the connection stays in a transaction block. The next
+`ROLLBACK` undoes only later DML. `now()` still denotes the original
+`BEGIN` time. A warning (01000) accompanies successful DDL in a block.
+After a DDL error, roll back the failed block and check the schema and
+committed data before retrying. On 4.0.4 and older engines the listener
+retains its compatibility path for schema statements before any write.
+Run migrations separately when atomic rollback of a batch is required.
 
 ## Cursors and streaming
 
@@ -209,9 +220,11 @@ df.to_sql("example", engine, if_exists="append", index=False)
 rewrites the PostgreSQL column types: `BIGINT` → `LONG`, `SMALLINT` → `SHORT`,
 `REAL` → `FLOAT`, `DOUBLE PRECISION` / `FLOAT(p>24)` → `DOUBLE`,
 `TIMESTAMP [WITH|WITHOUT TIME ZONE]` → `DATETIME`; `TEXT`, `VARCHAR(n)`,
-`INTEGER` are native. Types without a Machbase equivalent (`BOOLEAN`, `DATE`,
-`TIME`, `BYTEA`, ...) are not rewritten and the engine rejects the DDL, so
-convert such columns before writing. Pass `index=False`: the default index
+`INTEGER` are native. The 4.0.5 engine accepts BOOLEAN, DATE and TIME directly.
+Unsupported column types such as BYTEA can cause CREATE to fail. With
+`if_exists="replace"`, a previous DROP remains effective even if CREATE
+or INSERT fails. Check the target column types before replacing a table.
+Pass `index=False`: the default index
 column is named `index`, a Machbase reserved word. Create LOG or TAG tables
 with Machbase DDL first and use `if_exists="append"`.
 

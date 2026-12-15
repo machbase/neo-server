@@ -554,7 +554,7 @@ func (s *session) startPortal(p *portal) *pgError {
 		}
 		finish(tag)
 	case stmtDDL:
-		return s.runDDLInTx(func() *pgError {
+		return s.runDDLInTx(st.toks, func() *pgError {
 			res, err := s.db.Exec(context.Background(), st.sql)
 			if err != nil {
 				if s.tx != txIdle {

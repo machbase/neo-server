@@ -818,7 +818,7 @@ func (s *session) execStatement(stmt string) *pgError {
 	}
 	if isDDL(toks) {
 		stmt = rewriteCreateTable(stmt, toks)
-		return s.runDDLInTx(func() *pgError { return s.execEngine(stmt, toks) })
+		return s.runDDLInTx(toks, func() *pgError { return s.execEngine(stmt, toks) })
 	}
 	return s.execEngine(stmt, toks)
 }
@@ -844,6 +844,9 @@ func (s *session) engineError(err error) *pgError {
 	}
 	perr := toPgError(err)
 	var de *DBError
+	if errors.As(err, &de) && de.Code == 2860 {
+		return newFatal(codeConnectionFailure, "%s", de.Message)
+	}
 	if s.tx != txIdle && errors.As(err, &de) && de.Code == machbaseNotSupportedInTxCode {
 		// Machbase rejects DDL and similar statements inside its transaction.
 		perr.Code = codeActiveSQLTransaction
@@ -1113,7 +1116,12 @@ func (s *session) execEngine(sql string, toks []token) *pgError {
 // as a possible write in a transaction block.
 func (s *session) completionTag(res Result, toks []token) string {
 	if s.tx != txIdle {
-		s.writes++
+		if isDDL(toks) && s.engineCommitsDDL() {
+			s.writes, s.ddlWrites = 0, 0
+			s.sendNotice(codeWarning, "Machbase commits pending changes before DDL. ROLLBACK cannot undo prior changes or this DDL.")
+		} else {
+			s.writes++
+		}
 	}
 	n := res.RowsAffected()
 	switch {
@@ -1157,7 +1165,7 @@ func commandTag(toks []token) string {
 	loop:
 		for _, w := range words[1:] {
 			switch w {
-			case "or", "replace", "tag", "log", "volatile", "lookup", "unique", "bitmap", "keyword", "redblack", "lsm":
+			case "or", "replace", "tag", "log", "transaction", "volatile", "lookup", "unique", "bitmap", "keyword", "redblack", "lsm":
 				continue
 			}
 			tag += " " + strings.ToUpper(w)
