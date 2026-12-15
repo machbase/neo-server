@@ -4,8 +4,7 @@ package pgwire
 //
 // COPY FROM STDIN writes rows with the Machbase append protocol on the
 // session connection, which stays usable after the server rejects appended
-// data. In legacy cancellation mode it uses a separate connection of the
-// session user instead. The rows are not part of the session transaction.
+// data. The rows are not part of the session transaction.
 // COPY TO STDOUT runs a SELECT on the session connection and streams the rows
 // in CopyData messages.
 
@@ -453,20 +452,11 @@ func (s *session) copyFrom(cs *copyStmt) (string, *pgError) {
 			names[i] = strings.ToUpper(c.Name)
 		}
 	}
-	// Without reusable credentials the session owns the APPEND handle.
-	db := s.db
-	if s.cancelMode == cancelLegacy {
-		db, err = s.srv.cfg.Connector(ctx, s.dbUser, s.legacyPassword)
-		if err != nil {
-			return "", toPgError(err)
-		}
-		defer db.Close()
-	}
-	app, err := db.Append(ctx, cs.appendTable, names)
+	app, err := s.db.Append(ctx, cs.appendTable, names)
 	if err != nil {
 		return "", toPgError(err)
 	}
-	in := newCopyIn(s, cs, cols, app, db)
+	in := newCopyIn(s, cs, cols, app, s.db)
 	defer in.close()
 
 	formats := make([]uint16, len(cols))

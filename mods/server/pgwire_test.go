@@ -11,18 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPgWireLegacyCancelConfig(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		args := []string{"neo", "serve"}
-		if enabled {
-			args = append(args, "--pg-wire-allow-legacy-cancel", "true")
-		}
-		_, config, err := loadServerConfiguration(args, "edge", false, serverBootOptions{pname: "neo-test"}, nil)
-		require.NoError(t, err)
-		require.Equal(t, enabled, config.PgWire.AllowLegacyCancel)
-	}
-}
-
 func TestPgWireConfig(t *testing.T) {
 	tests := []struct {
 		name    string

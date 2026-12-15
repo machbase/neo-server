@@ -28,7 +28,6 @@ define VARS {
     MQTT_LISTEN_SOCK  = flag("--mqtt-listen-sock", DEF_MQTT_SOCK)
     PG_WIRE_LISTEN_HOST = flag("--pg-wire-listen-host", DEF_LISTEN_HOST)
     PG_WIRE_LISTEN_PORT = flag("--pg-wire-listen-port", DEF_PG_WIRE_PORT)
-    PG_WIRE_ALLOW_LEGACY_CANCEL = flag("--pg-wire-allow-legacy-cancel", false)
     PG_WIRE_MAX_CONNS   = flag("--pg-wire-max-conns", 100)
     PG_WIRE_IDLE_TIMEOUT       = flag("--pg-wire-idle-timeout", "0")       // 0 disables
     PG_WIRE_IDLE_IN_TX_TIMEOUT = flag("--pg-wire-idle-in-tx-timeout", "0") // 0 disables
@@ -149,7 +148,6 @@ module "machbase.com/neo-server" {
         }
         PgWire = {
             Listeners           = [ "tcp://${VARS_PG_WIRE_LISTEN_HOST}:${VARS_PG_WIRE_LISTEN_PORT}" ]
-            AllowLegacyCancel   = VARS_PG_WIRE_ALLOW_LEGACY_CANCEL
             MaxConns            = VARS_PG_WIRE_MAX_CONNS
             IdleTimeout         = VARS_PG_WIRE_IDLE_TIMEOUT
             IdleInTxTimeout     = VARS_PG_WIRE_IDLE_IN_TX_TIMEOUT

@@ -75,9 +75,6 @@ type QueryCanceler interface {
 type DBConn interface {
 	Exec(ctx context.Context, sql string) (Result, error)
 	Prepare(ctx context.Context, sql string) (Prepared, error)
-	// SessionID returns the Machbase session id used by
-	// ALTER SYSTEM CANCEL SESSION, or 0 if it is unknown.
-	SessionID() uint64
 	// Alive reports whether the connection can still be used.
 	Alive() bool
 	// Append opens an appender that writes rows to the named columns of
@@ -231,10 +228,6 @@ func (c *machnetConn) Cancel(ctx context.Context) error {
 
 func (c *machnetConn) abort() {
 	_ = c.conn.Abort()
-}
-
-func (c *machnetConn) SessionID() uint64 {
-	return c.conn.SessionID()
 }
 
 func (c *machnetConn) Alive() bool {

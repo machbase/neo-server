@@ -52,7 +52,10 @@ type fakeDB struct {
 	binds    [][]BindArg
 	alive    bool
 	closed   bool
-	sid      uint64
+	// noCancel makes the connection behave like an engine without native
+	// cancellation; cancel, when set, runs on Cancel.
+	noCancel bool
+	cancel   func() error
 	exec     func(sql string) (Result, error)
 	// paramTypes overrides the parameter types reported by Prepare.
 	paramTypes map[string][]Param
@@ -141,7 +144,13 @@ func (d *fakeDB) Prepare(ctx context.Context, sql string) (Prepared, error) {
 	return &fakePrepared{db: d, sql: sql, cols: res.Columns(), params: params, sel: res.IsSelect()}, nil
 }
 
-func (d *fakeDB) SessionID() uint64 { return d.sid }
+func (d *fakeDB) SupportsCancel() bool { return !d.noCancel }
+func (d *fakeDB) Cancel(context.Context) error {
+	if d.cancel != nil {
+		return d.cancel()
+	}
+	return nil
+}
 
 func (d *fakeDB) bindHistory() [][]BindArg {
 	d.mu.Lock()
@@ -258,13 +267,12 @@ func startTestServer(t testing.TB, mod func(*Config)) *testServer {
 	t.Helper()
 	ts := &testServer{}
 	cfg := Config{
-		ProductVersion:    "v8.0.0-test",
-		AllowLegacyCancel: true, // Exercise the existing SQL cancellation fixture.
+		ProductVersion: "v8.0.0-test",
 		Connector: func(ctx context.Context, user, password string) (DBConn, error) {
 			if user != "SYS" || password != "manager" {
 				return nil, &DBError{Code: machbaseLoginBadPasswordCode, Message: "invalid password"}
 			}
-			db := &fakeDB{alive: true, sid: 1, exec: defaultExec}
+			db := &fakeDB{alive: true, exec: defaultExec}
 			ts.mu.Lock()
 			ts.dbs = append(ts.dbs, db)
 			ts.mu.Unlock()

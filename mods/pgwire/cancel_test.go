@@ -47,12 +47,11 @@ func (d *cancelDB) Exec(ctx context.Context, sql string) (Result, error) {
 }
 
 func TestNativeCancelPolicy(t *testing.T) {
-	for _, mode := range []string{"native", "compat", "timeout", "failed", "disconnect"} {
+	for _, mode := range []string{"native", "timeout", "failed", "disconnect"} {
 		t.Run(mode, func(t *testing.T) {
 			d := &cancelDB{entered: make(chan struct{}), release: make(chan struct{}), fail: mode == "failed"}
 			var connects atomic.Int32
 			ts := startTestServer(t, func(c *Config) {
-				c.AllowLegacyCancel = mode == "compat" || d.fail
 				orig := c.Connector
 				c.Connector = func(ctx context.Context, u, p string) (DBConn, error) {
 					if connects.Add(1) != 1 {
@@ -64,13 +63,6 @@ func TestNativeCancelPolicy(t *testing.T) {
 				}
 			})
 			conn := ts.mustConnect(t)
-			ts.srv.mu.Lock()
-			retained := false
-			for sess := range ts.srv.sessions {
-				retained = retained || sess.legacyPassword != ""
-			}
-			ts.srv.mu.Unlock()
-			require.False(t, retained)
 			if mode == "timeout" {
 				_, err := execSimple(conn, "SET statement_timeout = 100")
 				require.NoError(t, err)
@@ -106,23 +98,33 @@ func TestNativeCancelPolicy(t *testing.T) {
 	}
 }
 
+// withoutCancel makes the test connections behave like an engine without
+// native cancellation.
+func withoutCancel(c *Config) {
+	orig := c.Connector
+	c.Connector = func(ctx context.Context, u, p string) (DBConn, error) {
+		db, err := orig(ctx, u, p)
+		if err == nil {
+			db.(*fakeDB).noCancel = true
+		}
+		return db, err
+	}
+}
+
 func TestUnsupportedCancelPolicy(t *testing.T) {
-	ts := startTestServer(t, func(c *Config) { c.AllowLegacyCancel = false })
+	ts := startTestServer(t, withoutCancel)
 	conn := ts.mustConnect(t)
 	_, err := execSimple(conn, "SET statement_timeout=100")
 	require.Equal(t, codeFeatureNotSupported, pgErrCode(err))
 	_, err = execSimple(conn, "select * from t")
 	require.NoError(t, err)
 	require.NoError(t, conn.CancelRequest(testCtx(t)))
-	ts.srv.mu.Lock()
-	defer ts.srv.mu.Unlock()
-	for s := range ts.srv.sessions {
-		require.Empty(t, s.legacyPassword)
-	}
+	_, err = execSimple(conn, "select * from t")
+	require.NoError(t, err)
 }
 
 func TestNativeCancelMachnet(t *testing.T) {
-	ts := startTestServer(t, func(c *Config) { c.Connector = machConnector(); c.AllowLegacyCancel = false })
+	ts := startMachServer(t)
 	conn := ts.mustConnect(t)
 	_, err := execSimple(conn, "SET statement_timeout=150")
 	if pgErrCode(err) == codeFeatureNotSupported {
@@ -135,37 +137,32 @@ func TestNativeCancelMachnet(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// Cancellation never opens another engine connection, with or without
+// native support.
 func TestCancelMachnetCompatibility(t *testing.T) {
-	for _, allow := range []bool{false, true} {
-		var connections atomic.Int32
-		var native atomic.Bool
-		ts := startTestServer(t, func(cfg *Config) {
-			cfg.AllowLegacyCancel = allow
-			cfg.Connector = func(ctx context.Context, u, p string) (DBConn, error) {
-				db, err := machConnector()(ctx, u, p)
-				if err == nil && connections.Add(1) == 1 {
-					native.Store(supportsNativeCancel(db))
-				}
-				return db, err
+	var connections atomic.Int32
+	var native atomic.Bool
+	ts := startTestServer(t, func(cfg *Config) {
+		cfg.Connector = func(ctx context.Context, u, p string) (DBConn, error) {
+			db, err := machConnector()(ctx, u, p)
+			if err == nil && connections.Add(1) == 1 {
+				native.Store(supportsNativeCancel(db))
 			}
-		})
-		conn := ts.mustConnect(t)
-		_, err := execSimple(conn, "SET statement_timeout=150")
-		if !allow && !native.Load() {
-			require.Equal(t, codeFeatureNotSupported, pgErrCode(err))
-		} else {
-			require.NoError(t, err)
-			_, err = execSimple(conn, "select count(*) from v$columns a,v$columns b,v$columns c where a.type=b.type and b.type=c.type")
-			require.Equal(t, codeQueryCanceled, pgErrCode(err))
+			return db, err
 		}
-		_, err = execSimple(conn, "select 1")
+	})
+	conn := ts.mustConnect(t)
+	_, err := execSimple(conn, "SET statement_timeout=150")
+	if !native.Load() {
+		require.Equal(t, codeFeatureNotSupported, pgErrCode(err))
+	} else {
 		require.NoError(t, err)
-		expected := 1
-		if allow && !native.Load() {
-			expected = 2
-		}
-		require.EqualValues(t, expected, connections.Load())
+		_, err = execSimple(conn, "select count(*) from v$columns a,v$columns b,v$columns c where a.type=b.type and b.type=c.type")
+		require.Equal(t, codeQueryCanceled, pgErrCode(err))
 	}
+	_, err = execSimple(conn, "select 1")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, connections.Load())
 }
 
 func TestIdleTimeoutDoesNotInterruptExecution(t *testing.T) {
@@ -208,7 +205,7 @@ func TestChallengeAndPGCancel(t *testing.T) {
 	defer stmt.Free()
 	require.NoError(t, stmt.ExecDirect(testCtx(t), "SELECT 1"))
 
-	ts := startTestServer(t, func(c *Config) { c.Connector = machConnector(); c.AllowLegacyCancel = false })
+	ts := startMachServer(t)
 	conn := ts.mustConnect(t)
 	_, err = execSimple(conn, "BEGIN")
 	require.NoError(t, err)
@@ -248,7 +245,6 @@ func startNativeServer(t *testing.T, exec func(d *nativeDB, sql string) (Result,
 	t.Helper()
 	dbs := make(chan *nativeDB, 4)
 	ts := startTestServer(t, func(c *Config) {
-		c.AllowLegacyCancel = false
 		orig := c.Connector
 		c.Connector = func(ctx context.Context, u, p string) (DBConn, error) {
 			base, err := orig(ctx, u, p)
@@ -387,7 +383,7 @@ func TestNativeDisconnectAbortsRunningQuery(t *testing.T) {
 }
 
 func TestUnsupportedCancelStartup(t *testing.T) {
-	ts := startTestServer(t, func(c *Config) { c.AllowLegacyCancel = false })
+	ts := startTestServer(t, withoutCancel)
 	host := "postgres://sys:manager@" + ts.addr + "/machbase?sslmode=disable"
 
 	_, err := ts.connect(t, host+"&statement_timeout=100")
@@ -414,48 +410,4 @@ func TestUnsupportedCancelStartup(t *testing.T) {
 	res, err := execSimple(conn, fmt.Sprintf("SELECT pg_cancel_backend(%d)", pid))
 	require.NoError(t, err)
 	require.Equal(t, "f", string(res[0].Rows[0][0]))
-}
-
-func TestLegacyCancelLostControlConnection(t *testing.T) {
-	entered := make(chan struct{})
-	var logins atomic.Int32
-	var session *fakeDB
-	ts := startTestServer(t, func(c *Config) {
-		orig := c.Connector
-		c.Connector = func(ctx context.Context, u, p string) (DBConn, error) {
-			base, err := orig(ctx, u, p)
-			if err != nil {
-				return nil, err
-			}
-			db := base.(*fakeDB)
-			if logins.Add(1) == 1 {
-				session = db
-				db.exec = func(sql string) (Result, error) {
-					if sql == "select slow" {
-						close(entered)
-						time.Sleep(2 * time.Second)
-					}
-					return defaultExec(sql)
-				}
-				return db, nil
-			}
-			// The control connection breaks while delivering the cancel.
-			db.alive = false
-			db.exec = func(string) (Result, error) { return nil, errors.New("connection reset") }
-			return db, nil
-		}
-	})
-	conn := ts.mustConnect(t)
-	result := make(chan error, 1)
-	go func() { _, err := execSimple(conn, "select slow"); result <- err }()
-	<-entered
-	require.NoError(t, conn.CancelRequest(testCtx(t)))
-	// The cancel may still reach a later statement: the session must end.
-	select {
-	case err := <-result:
-		require.Error(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("session was not terminated")
-	}
-	require.Eventually(t, session.isClosed, 3*time.Second, 10*time.Millisecond)
 }

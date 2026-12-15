@@ -66,17 +66,14 @@ type session struct {
 	// the TLS upgrade, so Server.Stop may use it from another goroutine.
 	rawConn net.Conn
 
-	// Only explicit legacy compatibility may retain credentials.
-	legacyPassword string
-	cancelMode     cancelMode
-	activeSeq      atomic.Uint64
-	cancelRows     atomic.Bool
-	incoming       chan frontendPacket
-	readerStop     chan struct{}
-	readerDone     chan struct{}
-	sid            uint64
-	execMu         sync.Mutex
-	running        bool
+	cancelMode cancelMode
+	activeSeq  atomic.Uint64
+	cancelRows atomic.Bool
+	incoming   chan frontendPacket
+	readerStop chan struct{}
+	readerDone chan struct{}
+	execMu     sync.Mutex
+	running    bool
 	// stmtTimer cancels the running statement when statement_timeout
 	// expires; timedOut tells the error report that it did.
 	stmtTimer *time.Timer
@@ -184,9 +181,6 @@ func (s *session) run() {
 			s.shutdown()
 			<-s.readerDone
 		}
-		s.execMu.Lock()
-		s.legacyPassword = ""
-		s.execMu.Unlock()
 		if s.db != nil {
 			s.closePortals(true, false)
 			s.closeStatements(true)
@@ -373,23 +367,13 @@ func (s *session) startup() (bool, error) {
 	pid, secret := newCancelKey()
 	s.srv.mu.Lock()
 	s.pid, s.secret = pid, secret
-	s.sid = db.SessionID()
-	switch {
-	case supportsNativeCancel(db):
+	if supportsNativeCancel(db) {
 		s.cancelMode = cancelNative
-	case s.srv.cfg.AllowLegacyCancel && s.sid != 0:
-		s.cancelMode = cancelLegacy
-		s.legacyPassword = pw.Password
-	default:
-		s.cancelMode = cancelUnsupported
 	}
 	pw.Password = ""
 	s.srv.mu.Unlock()
 	if s.cancelMode == cancelUnsupported && s.params.statementTimeout > 0 {
 		return false, s.fatal(newFatal(codeFeatureNotSupported, "statement_timeout requires query cancellation"))
-	}
-	if s.cancelMode == cancelLegacy {
-		s.srv.log.Warnf("session %d: legacy cancellation enabled, retaining login credentials", s.pid)
 	}
 	s.authed = true
 	s.started = time.Now()
@@ -1224,31 +1208,10 @@ func (s *session) cancelLocked() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cancelTimeout)
 	defer cancel()
-	if s.cancelMode == cancelNative {
-		s.cancelRows.Store(true)
-		if err := s.db.(QueryCanceler).Cancel(ctx); err != nil {
-			s.srv.log.Warnf("session %d: native cancel failed: %v", s.pid, err)
-		}
-		return
+	s.cancelRows.Store(true)
+	if err := s.db.(QueryCanceler).Cancel(ctx); err != nil {
+		s.srv.log.Warnf("session %d: native cancel failed: %v", s.pid, err)
 	}
-	db, err := s.srv.cfg.Connector(ctx, s.dbUser, s.legacyPassword)
-	if err != nil {
-		s.srv.log.Warnf("session %d: cancel connection failed: %v", s.pid, err)
-		return
-	}
-	defer db.Close()
-	res, err := db.Exec(ctx, "ALTER SYSTEM CANCEL SESSION "+strconv.FormatUint(s.sid, 10))
-	if err != nil {
-		s.srv.log.Debugf("session %d: cancel failed: %v", s.pid, err)
-		// A lost acknowledgement can leave an unscoped legacy cancel in flight.
-		if !db.Alive() {
-			s.abortEngine()
-			s.shutdown()
-		}
-		return
-	}
-	res.Close()
-	s.srv.log.Debugf("session %d: cancel requested for Machbase session %d", s.pid, s.sid)
 }
 
 // deadlineWriter sets a write deadline before each write to the client.
