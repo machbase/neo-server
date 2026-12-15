@@ -61,8 +61,8 @@ func TestCatalogReflection(t *testing.T) {
 	// columns: internal columns are hidden
 	require.Equal(t, [][]string{
 		{"name", "character varying(40)", "<null>", "t", "t", "<null>", "", "<null>", "<null>"},
-		{"time", "timestamp with time zone", "<null>", "f", "t", "<null>", "", "<null>", "<null>"},
-		{"value", "double precision", "<null>", "f", "t", "<null>", "", "<null>", "<null>"},
+		{"time", "timestamp with time zone", "<null>", "t", "t", "<null>", "", "<null>", "<null>"},
+		{"value", "double precision", "<null>", "t", "t", "<null>", "", "<null>", "<null>"},
 	}, run(queries[3]))
 	// domains, enums
 	require.Empty(t, run(queries[4]))
@@ -273,7 +273,7 @@ func TestInformationSchema(t *testing.T) {
 	// Grafana query builder: column list.
 	require.Equal(t, [][]string{{"name", "character varying"}, {"time", "timestamp with time zone"}, {"value", "double precision"}},
 		query(`select quote_ident(column_name) as "column", data_type as "type" from information_schema.columns where quote_ident(table_name) = $1`, []byte("t")))
-	require.Equal(t, [][]string{{"name", "1", "NO", "40", "varchar"}, {"value", "3", "YES", "", "float8"}},
+	require.Equal(t, [][]string{{"name", "1", "NO", "40", "varchar"}, {"value", "3", "NO", "", "float8"}},
 		query("select c.column_name, c.ordinal_position, c.is_nullable, c.character_maximum_length, c.udt_name from information_schema.columns c where c.table_name = 't' and c.column_name in ('name', 'value') limit 5"))
 	// Only the columns of the matching table are read.
 	require.NotContains(t, strings.Join(ts.lastDB().history(), "\n"), "TABLE_ID = 20")

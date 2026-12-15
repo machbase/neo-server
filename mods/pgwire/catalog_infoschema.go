@@ -23,7 +23,7 @@ var infoSchemaColumns = map[string][]string{
 	"columns": {"table_catalog", "table_schema", "table_name", "column_name", "ordinal_position",
 		"column_default", "is_nullable", "data_type", "character_maximum_length", "character_octet_length",
 		"numeric_precision", "numeric_precision_radix", "numeric_scale", "datetime_precision",
-		"udt_catalog", "udt_schema", "udt_name", "is_identity", "is_generated", "is_updatable"},
+		"udt_catalog", "udt_schema", "udt_name", "is_identity", "identity_generation", "is_generated", "is_updatable"},
 	"schemata": {"catalog_name", "schema_name", "schema_owner", "default_character_set_catalog",
 		"default_character_set_schema", "default_character_set_name", "sql_path"},
 }
@@ -431,6 +431,10 @@ func (s *session) infoSchemaRows(view string, keep func(metaRow) bool) ([]metaRo
 			r["udt_catalog"] = s.database
 			r["udt_schema"] = "pg_catalog"
 			r["is_identity"] = "NO"
+			if c.attrs.AutoIncrement {
+				r["is_identity"] = "YES"
+				r["identity_generation"] = "BY DEFAULT"
+			}
 			r["is_generated"] = "NEVER"
 			r["is_updatable"] = "YES"
 			switch pt.OID {

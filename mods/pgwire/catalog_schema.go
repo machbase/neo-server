@@ -83,7 +83,14 @@ func (s *session) snapshot() (*catalogSnapshot, *pgError) {
 			snap.loginUID = uid
 		}
 	}
-	rows, perr = s.queryRows(ctx, "SELECT NAME, ID, TYPE, USER_ID FROM M$SYS_TABLES")
+	// A PostgreSQL connection sees one database. Local table IDs may be
+	// reused by mounted databases or other active catalogs.
+	scoped, _ := s.catalogCapabilities()
+	query := "SELECT NAME, ID, TYPE, USER_ID FROM M$SYS_TABLES"
+	if scoped {
+		query = "SELECT NAME, ID, TYPE, USER_ID, DATABASE_ID FROM M$SYS_TABLES WHERE DATABASE_NAME = CURRENT_DATABASE()"
+	}
+	rows, perr = s.queryRows(ctx, query)
 	if perr != nil {
 		return nil, perr
 	}
@@ -106,6 +113,16 @@ func (s *session) snapshot() (*catalogSnapshot, *pgError) {
 		}
 		t := tableInfo{name: name, id: id, uid: uid, schema: owner}
 		t.typ, _ = catalogInt(row[2])
+		if scoped {
+			if len(row) < 5 {
+				continue
+			}
+			dbid, ok := catalogInt(row[4])
+			if !ok || dbid <= 0 {
+				continue
+			}
+			t.databaseID = dbid
+		}
 		snap.tables = append(snap.tables, t)
 	}
 	sort.Slice(snap.tables, func(i, j int) bool {

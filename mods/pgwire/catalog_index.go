@@ -10,12 +10,6 @@ import (
 // This file builds the pg_index, pg_constraint and pg_am rows and the index
 // rows of pg_class from M$SYS_INDEXES and M$SYS_INDEX_COLUMNS, and answers
 // pg_get_indexdef() and pg_get_constraintdef().
-//
-// Machbase index ids and table ids come from one sequence, so the index id is
-// the oid of the index relation. A PRIMARY KEY or UNIQUE index is also a
-// pg_constraint row with the oid constraintOidBase + index id. Tag tables
-// have no index rows: their indexes belong to the hidden _<TABLE>_META table,
-// and the tag name is not unique among the rows of the table.
 
 const (
 	// constraintOidBase + index id is the oid of a constraint.
@@ -42,90 +36,211 @@ func (ix indexInfo) oid() uint32 { return uint32(ix.id) }
 
 func (ix indexInfo) constraintOid() uint32 { return constraintOidBase + uint32(ix.id) }
 
-// indexKind classifies an index: transaction tables report PRIMARY and
-// UNIQUE in RDB_KIND, while the primary key index of a volatile or lookup
-// table only has the __PK_IDX_ name prefix.
-func indexKind(name, rdbKind string) string {
+// indexKind uses the name convention only on legacy servers.
+func indexKind(name, kind string, legacy bool) string {
 	switch {
-	case strings.EqualFold(rdbKind, "PRIMARY"), strings.HasPrefix(strings.ToUpper(name), "__PK_IDX_"):
+	case strings.EqualFold(kind, "PRIMARY"):
 		return "p"
-	case strings.EqualFold(rdbKind, "UNIQUE"):
+	case strings.EqualFold(kind, "UNIQUE"):
 		return "u"
+	case legacy && strings.HasPrefix(strings.ToUpper(name), "__PK_IDX_"):
+		return "p"
 	}
 	return ""
 }
 
-// loadIndexes reads the indexes of the given tables. Machbase versions
-// without M$SYS_INDEXES.RDB_KIND only report the primary keys of volatile
-// and lookup tables. When the index metadata cannot be read, e.g. for lack
-// of privileges, there are no indexes rather than a failing navigator.
-func (s *session) loadIndexes(tables []tableInfo) []indexInfo {
-	ctx := context.Background()
-	visible := make(map[int64]bool, len(tables))
-	for _, t := range tables {
-		visible[t.id] = true
+type tagProjection struct {
+	tableID int64
+	columns map[int64]int64
+}
+
+// The META table is hidden. Only columns with an explicit user-facing
+// mapping may occur in a projected index.
+func (s *session) tagProjections(scope string, visible map[int64]tableInfo) map[int64]*tagProjection {
+	rows, err := s.queryRows(context.Background(), "SELECT TABLE_ID, META_TABLE_ID, COLUMN_ID, META_COLUMN_ID, COLUMN_ROLE FROM M$SYS_TAG_COLUMNS"+scope)
+	if err != nil {
+		return nil
 	}
-	rows, perr := s.queryRows(ctx, "SELECT ID, NAME, TABLE_ID, TYPE, RDB_KIND FROM M$SYS_INDEXES")
+	ret := map[int64]*tagProjection{}
+	for _, r := range rows {
+		if len(r) < 5 {
+			continue
+		}
+		tid, tableOK := catalogInt(r[0])
+		mid, metaOK := catalogInt(r[1])
+		cid, colOK := catalogInt(r[2])
+		mcid, metaColOK := catalogInt(r[3])
+		if !tableOK || !metaOK || !colOK || !metaColOK || visible[tid].typ != 6 {
+			continue
+		}
+		switch valueString(r[4], nil) {
+		case "TAG_NAME", "METADATA":
+		default:
+			continue
+		}
+		if ret[mid] == nil {
+			ret[mid] = &tagProjection{tableID: tid, columns: map[int64]int64{}}
+		}
+		ret[mid].columns[mcid] = cid
+	}
+	return ret
+}
+
+// Each snapshot is scoped to the current database. Even within it, Cluster
+// can use index ID zero for the primary indexes of several different tables.
+func (s *session) loadIndexes(tables []tableInfo) []indexInfo {
+	if len(tables) == 0 {
+		return nil
+	}
+	ctx := context.Background()
+	visible := make(map[int64]tableInfo, len(tables))
+	hasTag := false
+	for _, t := range tables {
+		visible[t.id] = t
+		hasTag = hasTag || t.typ == 6
+	}
+	scope := ""
+	if tables[0].databaseID > 0 {
+		scope = " WHERE DATABASE_ID = " + strconv.FormatInt(tables[0].databaseID, 10)
+	}
+	_, explicit := s.catalogCapabilities()
+	var tags map[int64]*tagProjection
+	if explicit && hasTag {
+		tags = s.tagProjections(scope, visible)
+	}
+	rows, perr := s.queryRows(ctx, "SELECT ID, NAME, TABLE_ID, TYPE, RDB_KIND FROM M$SYS_INDEXES"+scope)
 	if perr != nil {
-		if rows, perr = s.queryRows(ctx, "SELECT ID, NAME, TABLE_ID, TYPE FROM M$SYS_INDEXES"); perr != nil {
+		if explicit {
+			return nil
+		}
+		rows, perr = s.queryRows(ctx, "SELECT ID, NAME, TABLE_ID, TYPE FROM M$SYS_INDEXES"+scope)
+		if perr != nil {
 			return nil
 		}
 	}
-	byID := map[int64]*indexInfo{}
-	var ret []*indexInfo
+	type indexKey struct{ table, id int64 }
+	type keyCol struct{ col, ord int64 }
+	keys := map[indexKey][]keyCol{}
+	// Pre-4.0.3 catalogs lack database scoping and use global index IDs.
+	fields := "INDEX_ID, COL_ID, ORDINAL_POSITION"
+	if scope != "" {
+		fields += ", TABLE_ID"
+	}
+	columns, perr := s.queryRows(ctx, "SELECT "+fields+" FROM M$SYS_INDEX_COLUMNS"+scope)
+	if perr != nil {
+		return nil
+	}
+	for _, r := range columns {
+		if len(r) < 3 {
+			continue
+		}
+		id, idOK := catalogInt(r[0])
+		col, colOK := catalogInt(r[1])
+		ord, ordOK := catalogInt(r[2])
+		if !idOK || !colOK || !ordOK {
+			continue
+		}
+		k := indexKey{id: id}
+		if scope != "" {
+			if len(r) < 4 {
+				continue
+			}
+			var ok bool
+			if k.table, ok = catalogInt(r[3]); !ok {
+				continue
+			}
+		}
+		keys[k] = append(keys[k], keyCol{col, ord})
+	}
+	var out []indexInfo
 	for _, r := range rows {
 		if len(r) < 4 {
 			continue
 		}
-		id, ok1 := catalogInt(r[0])
-		tid, ok2 := catalogInt(r[2])
-		if !ok1 || !ok2 || !visible[tid] {
+		id, idOK := catalogInt(r[0])
+		tid, tableOK := catalogInt(r[2])
+		if !idOK || !tableOK {
 			continue
 		}
-		ix := &indexInfo{id: id, name: valueString(r[1], nil), tableID: tid}
+		tag := tags[tid]
+		table, ok := visible[tid]
+		if !ok && tag == nil {
+			continue
+		}
+		ix := indexInfo{id: id, name: valueString(r[1], nil), tableID: tid}
 		ix.typ, _ = catalogInt(r[3])
-		rdbKind := ""
+		kind := ""
 		if len(r) > 4 && r[4] != nil {
-			rdbKind = strings.TrimSpace(valueString(r[4], nil))
+			kind = strings.TrimSpace(valueString(r[4], nil))
 		}
-		ix.kind = indexKind(ix.name, rdbKind)
-		byID[id] = ix
-		ret = append(ret, ix)
-	}
-	if len(ret) == 0 {
-		return nil
-	}
-	rows, perr = s.queryRows(ctx, "SELECT INDEX_ID, COL_ID, ORDINAL_POSITION FROM M$SYS_INDEX_COLUMNS")
-	if perr != nil {
-		return nil
-	}
-	type keyCol struct{ col, ord int64 }
-	keys := map[int64][]keyCol{}
-	for _, r := range rows {
-		if len(r) < 3 {
+		if tag != nil {
+			// META uniqueness applies only to sensor records, never measurements.
+			ix.tableID = tag.tableID
+		} else if table.typ != 6 {
+			ix.kind = indexKind(ix.name, kind, !explicit)
+		}
+		k := indexKey{id: id}
+		if scope != "" {
+			k.table = tid
+		}
+		parts := keys[k]
+		if len(parts) == 0 {
 			continue
 		}
-		id, ok1 := catalogInt(r[0])
-		col, ok2 := catalogInt(r[1])
-		ord, _ := catalogInt(r[2])
-		if ok1 && ok2 && byID[id] != nil {
-			keys[id] = append(keys[id], keyCol{col, ord})
+		sort.SliceStable(parts, func(i, j int) bool { return parts[i].ord < parts[j].ord })
+		for _, p := range parts {
+			col := p.col
+			if tag != nil {
+				mapped, ok := tag.columns[col]
+				if !ok {
+					break
+				}
+				col = mapped
+			}
+			ix.colIDs = append(ix.colIDs, col)
+		}
+		if len(ix.colIDs) == len(parts) {
+			out = append(out, ix)
 		}
 	}
-	out := make([]indexInfo, 0, len(ret))
-	for _, ix := range ret {
-		kc := keys[ix.id]
-		if len(kc) == 0 {
-			continue
-		}
-		sort.SliceStable(kc, func(i, j int) bool { return kc[i].ord < kc[j].ord })
-		for _, k := range kc {
-			ix.colIDs = append(ix.colIDs, k.col)
-		}
-		out = append(out, *ix)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].id < out[j].id })
+	assignIndexOIDs(out, visible)
 	return out
+}
+
+// Preserve unique, nonzero native OIDs. Allocate replacements in a stable
+// order for table-local IDs, avoiding relation and constraint collisions.
+func assignIndexOIDs(idx []indexInfo, tables map[int64]tableInfo) {
+	sort.Slice(idx, func(i, j int) bool {
+		a, b := idx[i], idx[j]
+		if a.id != b.id {
+			return a.id < b.id
+		}
+		if a.tableID != b.tableID {
+			return a.tableID < b.tableID
+		}
+		return a.name < b.name
+	})
+	used := make(map[int64]bool, len(tables)+len(idx))
+	for id := range tables {
+		used[id] = true
+	}
+	for _, ix := range idx {
+		used[ix.id] = true
+	}
+	seen := map[int64]bool{}
+	for i := range idx {
+		ix := &idx[i]
+		_, table := tables[ix.id]
+		if ix.id <= 0 || ix.id >= int64(constraintOidBase) || table || seen[ix.id] {
+			id := int64(1<<28) | (ix.tableID & ((1 << 28) - 1))
+			for used[id] {
+				id++
+			}
+			ix.id = id
+			used[id] = true
+		}
+		seen[ix.id] = true
+	}
 }
 
 // indexes returns the indexes of the visible tables, read once per run.

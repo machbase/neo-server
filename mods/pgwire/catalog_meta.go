@@ -27,6 +27,7 @@ const (
 
 // columnInfo is a user column of a Machbase table.
 type columnInfo struct {
+	attrs     api.ColumnAttributes
 	name      string
 	id        int64 // M$SYS_COLUMNS.ID, referenced by M$SYS_INDEX_COLUMNS.COL_ID
 	typ       api.ColumnType
@@ -41,16 +42,20 @@ func (c columnInfo) pgType() pgType {
 	return machColumnType(c.typ, c.length, c.precision, c.scale)
 }
 
-// notNull reports whether the column rejects NULL: a NOT NULL or PRIMARY KEY
-// column, or the tag name of a tag table.
-func (c columnInfo) notNull() bool {
-	return c.flag&(colFlagNotNull|colFlagPrimaryKey|colFlagTagName) != 0
+func (c columnInfo) notNull() bool { return c.attrs.NotNull }
+
+// PostgreSQL BY DEFAULT identity accepts explicit values.
+func (c columnInfo) identity() string {
+	if c.attrs.AutoIncrement {
+		return "d"
+	}
+	return ""
 }
 
 // primaryKey reports whether the column is the PRIMARY KEY of a table. The
 // tag name of a tag table is not: many rows share one tag name.
 func (c columnInfo) primaryKey() bool {
-	return c.flag&colFlagPrimaryKey != 0
+	return c.attrs.PrimaryKey && c.flag&colFlagTagName == 0
 }
 
 // remark describes the Machbase role of a tag table column.
@@ -66,20 +71,48 @@ func (c columnInfo) remark() any {
 	return nil
 }
 
-// tableColumns returns the user columns of t. Hidden columns (names starting
-// with '_') are excluded.
+// columnRows shares the projection and catalog scope between the single-table
+// and bulk paths. The bulk path prefixes each row with its owning table ID.
+func (s *session) columnRows(t tableInfo, bulk bool) ([][]any, *pgError) {
+	fields := "NAME, TYPE, LENGTH, PRECISION, SCALE, FLAG, ID"
+	order := " ORDER BY ID"
+	filter := " WHERE TABLE_ID = " + strconv.FormatInt(t.id, 10)
+	if bulk {
+		fields = "TABLE_ID, " + fields
+		filter = ""
+		order = " ORDER BY TABLE_ID, ID"
+	}
+	if t.databaseID > 0 {
+		if bulk {
+			filter = " WHERE "
+		} else {
+			filter += " AND "
+		}
+		filter += "DATABASE_ID = " + strconv.FormatInt(t.databaseID, 10)
+	}
+	query := func(extra string) ([][]any, *pgError) {
+		return s.queryRows(context.Background(), "SELECT "+fields+extra+" FROM M$SYS_COLUMNS"+filter+order)
+	}
+	if _, explicit := s.catalogCapabilities(); explicit {
+		rows, err := query(", IS_PRIMARY_KEY, IS_NOT_NULL, IS_AUTO_INCREMENT")
+		if err == nil || err.Code != codeUndefinedColumn {
+			return rows, err
+		}
+	}
+	return query("")
+}
+
 func (s *session) tableColumns(t tableInfo) ([]columnInfo, *pgError) {
-	rows, perr := s.queryRows(context.Background(),
-		"SELECT NAME, TYPE, LENGTH, PRECISION, SCALE, FLAG, ID FROM M$SYS_COLUMNS WHERE TABLE_ID = "+strconv.FormatInt(t.id, 10)+" ORDER BY ID")
+	rows, perr := s.columnRows(t, false)
 	if perr != nil {
 		return nil, perr
 	}
-	return parseColumns(rows), nil
+	return parseColumns(t, rows), nil
 }
 
 // parseColumns converts M$SYS_COLUMNS rows (NAME, TYPE, LENGTH, PRECISION,
 // SCALE, FLAG, ID) of one table, ordered by ID, to the visible columns.
-func parseColumns(rows [][]any) []columnInfo {
+func parseColumns(t tableInfo, rows [][]any) []columnInfo {
 	var ret []columnInfo
 	for _, r := range rows {
 		if len(r) < 6 || r[0] == nil {
@@ -96,6 +129,19 @@ func parseColumns(rows [][]any) []columnInfo {
 		c.precision, _ = catalogInt(r[3])
 		c.scale, _ = catalogInt(r[4])
 		c.flag, _ = catalogInt(r[5])
+		c.attrs = api.ColumnFlag(c.flag).Attributes()
+		if len(r) >= 10 {
+			pk, pok := catalogInt(r[7])
+			nn, nok := catalogInt(r[8])
+			ai, aok := catalogInt(r[9])
+			if pok && nok && aok {
+				c.attrs = api.ColumnAttributes{PrimaryKey: pk == 1, NotNull: nn == 1, AutoIncrement: ai == 1}
+			}
+		}
+		// A logical primary key on a TAG table names a sensor.
+		if t.typ == 6 && c.attrs.PrimaryKey {
+			c.flag |= colFlagTagName
+		}
 		c.id = -1
 		if len(r) > 6 {
 			if id, ok := catalogInt(r[6]); ok {
@@ -531,11 +577,15 @@ func jdbcColumns(toks []token) *catalogQuery {
 					continue
 				}
 				pt := c.pgType()
+				var identity any
+				if c.attrs.AutoIncrement {
+					identity = c.identity()
+				}
 				rows = append(rows, metaRow{
 					"current_database": s.database, "nspname": t.schema, "relname": pgColumnName(t.name),
 					"attname": name, "atttypid": pt.OID, "attnotnull": c.notNull(), "atttypmod": pt.TypeMod,
 					"attlen": typeLen(pt), "typtypmod": int32(-1), "attnum": int64(c.pos),
-					"description": c.remark(), "typbasetype": uint32(0), "typtype": "b",
+					"attidentity": identity, "description": c.remark(), "typbasetype": uint32(0), "typtype": "b",
 				})
 			}
 		}
@@ -543,8 +593,7 @@ func jdbcColumns(toks []token) *catalogQuery {
 	})
 }
 
-// primaryKeyQuery answers the primary key lookups of pgJDBC. The tag name
-// column is the primary key of a tag table.
+// primaryKeyQuery reports row identifiers to pgJDBC, excluding TAG names.
 func primaryKeyQuery(toks []token, types map[string]uint32) *catalogQuery {
 	schema, ok1 := filterAfter(toks, "and n . nspname =", matchEqual)
 	table, ok2 := filterAfter(toks, "and ct . relname =", matchEqual)
@@ -556,6 +605,15 @@ func primaryKeyQuery(toks []token, types map[string]uint32) *catalogQuery {
 		if perr != nil {
 			return nil, perr
 		}
+		// A composite key can use a different order from the table definition.
+		keys := map[int64]indexInfo{}
+		if _, explicit := s.catalogCapabilities(); explicit {
+			for _, ix := range s.loadIndexes(tables) {
+				if ix.kind == "p" {
+					keys[ix.tableID] = ix
+				}
+			}
+		}
 		var rows []metaRow
 		for _, t := range tables {
 			cols, perr := s.tableColumns(t)
@@ -563,18 +621,33 @@ func primaryKeyQuery(toks []token, types map[string]uint32) *catalogQuery {
 				return nil, perr
 			}
 			tname := pgColumnName(t.name)
+			pkName := tname + "_pkey"
+			if key, ok := keys[t.id]; ok {
+				pkName = pgColumnName(key.name)
+				byID := make(map[int64]columnInfo, len(cols))
+				for _, c := range cols {
+					byID[c.id] = c
+				}
+				cols = nil
+				for _, id := range key.colIDs {
+					col, ok := byID[id]
+					if !ok || !col.primaryKey() {
+						cols = nil
+						break
+					}
+					cols = append(cols, col)
+				}
+			}
 			seq := int16(0)
 			for _, c := range cols {
-				// The tag name identifies the rows of a tag table for JDBC
-				// clients, unlike the pg_constraint rows of DBeaver.
-				if !c.primaryKey() && c.flag&colFlagTagName == 0 {
+				if !c.primaryKey() {
 					continue
 				}
 				seq++
 				pt := c.pgType()
 				rows = append(rows, metaRow{
 					"table_cat": s.database, "table_schem": t.schema, "table_name": tname,
-					"column_name": pgColumnName(c.name), "key_seq": seq, "pk_name": tname + "_pkey",
+					"column_name": pgColumnName(c.name), "key_seq": seq, "pk_name": pkName,
 					"attname": pgColumnName(c.name), "atttypid": pt.OID, "atttypmod": pt.TypeMod,
 				})
 			}
@@ -647,8 +720,9 @@ func psqlTableInfo(toks []token) *catalogQuery {
 		if perr != nil || t == nil {
 			return nil, perr
 		}
+		hasIndex := len(s.loadIndexes([]tableInfo{*t})) > 0
 		return []metaRow{{
-			"relchecks": int16(0), "relkind": "r", "relhasindex": false, "relhasrules": false,
+			"relchecks": int16(0), "relkind": "r", "relhasindex": hasIndex, "relhasrules": false,
 			"relhastriggers": false, "relrowsecurity": false, "relforcerowsecurity": false,
 			"relhasoids": false, "relispartition": false, "reltablespace": uint32(0),
 			"reloftype": "", "relpersistence": "p", "relreplident": "d", "amname": "heap",
@@ -676,7 +750,7 @@ func psqlColumns(toks []token) *catalogQuery {
 		for i, c := range cols {
 			rows[i] = metaRow{
 				"attname": pgColumnName(c.name), "format_type": formatPgType(c.pgType()),
-				"attnotnull": c.notNull(), "attidentity": "", "attgenerated": "",
+				"attnotnull": c.notNull(), "attidentity": c.identity(), "attgenerated": "",
 				"attstorage": "p", "col_description": c.remark(),
 			}
 		}

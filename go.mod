@@ -29,7 +29,7 @@ require (
 	github.com/jedib0t/go-pretty/v6 v6.8.3
 	github.com/jellydator/ttlcache/v3 v3.4.1
 	github.com/lib/pq v1.12.3
-	github.com/machbase/neo-client/v2 v2.0.3-0.20261215000005-2cf949ce0295
+	github.com/machbase/neo-client/v2 v2.0.3-0.20261215031151-5c597038fc48
 	github.com/magefile/mage v1.17.2
 	github.com/mattn/go-colorable v0.1.16
 	github.com/mattn/go-sqlite3 v1.14.53

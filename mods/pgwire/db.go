@@ -230,6 +230,18 @@ func (c *machnetConn) abort() {
 	_ = c.conn.Abort()
 }
 
+// Keep catalog capabilities optional for third-party DBConn implementations.
+func (c *machnetConn) catalogCapabilities() (bool, bool) {
+	return c.conn.SupportsDatabaseMetadata(), c.conn.SupportsCatalogAttributes()
+}
+
+func (s *session) catalogCapabilities() (bool, bool) {
+	if db, ok := s.db.(interface{ catalogCapabilities() (bool, bool) }); ok {
+		return db.catalogCapabilities()
+	}
+	return false, false
+}
+
 func (c *machnetConn) Alive() bool {
 	return c.conn.IsOpen()
 }

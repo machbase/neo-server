@@ -483,11 +483,12 @@ func columnItemName(item []token) string {
 
 // tableInfo is a user table visible through the catalog intercepts.
 type tableInfo struct {
-	name   string
-	id     int64
-	typ    int64  // M$SYS_TABLES.TYPE
-	uid    int64  // owner USER_ID
-	schema string // lower-case owner name
+	databaseID int64 // 0 for engines without database-scoped metadata
+	name       string
+	id         int64
+	typ        int64  // M$SYS_TABLES.TYPE
+	uid        int64  // owner USER_ID
+	schema     string // lower-case owner name
 }
 
 // queryRows runs an internal catalog query and returns all rows.

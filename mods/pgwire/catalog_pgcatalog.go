@@ -1,7 +1,6 @@
 package pgwire
 
 import (
-	"context"
 	"sort"
 	"strconv"
 	"strings"
@@ -826,7 +825,7 @@ func (vc *vcatRun) attributeRows(hint map[string]any) ([]metaRow, *pgError) {
 				"attlen": typeLen(pt), "attnum": int16(c.pos), "attcacheoff": int32(-1),
 				"atttypmod": pt.TypeMod, "attndims": ndims, "attcompression": "",
 				"attnotnull": c.notNull(), "atthasdef": false, "atthasmissing": false,
-				"attidentity": "", "attgenerated": "", "attisdropped": false, "attislocal": true,
+				"attidentity": c.identity(), "attgenerated": "", "attisdropped": false, "attislocal": true,
 				"attinhcount": int16(0), "attcollation": uint32(0),
 			}
 			if typ != nil {
@@ -850,8 +849,7 @@ func (s *session) columnsOf(tables []tableInfo) ([][]columnInfo, *pgError) {
 	if len(tables) == 0 {
 		return ret, nil
 	}
-	rows, perr := s.queryRows(context.Background(),
-		"SELECT TABLE_ID, NAME, TYPE, LENGTH, PRECISION, SCALE, FLAG, ID FROM M$SYS_COLUMNS ORDER BY TABLE_ID, ID")
+	rows, perr := s.columnRows(tables[0], true)
 	if perr != nil {
 		return nil, perr
 	}
@@ -865,7 +863,7 @@ func (s *session) columnsOf(tables []tableInfo) ([][]columnInfo, *pgError) {
 		}
 	}
 	for i, t := range tables {
-		ret[i] = parseColumns(byID[t.id])
+		ret[i] = parseColumns(t, byID[t.id])
 	}
 	return ret, nil
 }

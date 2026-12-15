@@ -292,21 +292,23 @@ the listener uses and their array types. `pg_description`, `pg_attrdef`, and
 Internal catalog types (`aclitem[]`, `xid`, `regproc`, `pg_node_tree`,
 `anyarray`) are returned as `text`.
 
-Indexes and keys: every Machbase index of a visible table is a `pg_class` row
-(`relkind = 'i'`, `relam` = btree, OID = index id) with a `pg_index` row
-(`indkey` etc. as space separated text). Primary keys (the `PRIMARY KEY` of a
-transaction, volatile, or lookup table, index name `__PK_IDX_<table>_<n>`)
-and `UNIQUE` indexes are also reported as `pg_constraint` rows (`contype`
-`p` / `u`, `conkey` as `int2[]`). `pg_get_indexdef(oid[, col, pretty])` and
-`pg_get_constraintdef(oid[, pretty])` return Machbase DDL such as
-`CREATE UNIQUE INDEX tx_u ON sys.tx (b, a)`, `CREATE KEYWORD INDEX lg_kw ON
-sys.lg (msg)`, or `PRIMARY KEY (id)`. `attnotnull` is true for `NOT NULL`
-columns, primary key columns, and the tag name column. Tag table indexes
-belong to an internal table and are not shown; a tag table has no
-constraint, because deleting a row by its tag name would delete every row
-of that tag. If the engine does not expose `M$SYS_INDEXES.RDB_KIND`, only
-the name based primary key detection is used; if index metadata cannot be
-read at all, no indexes are reported.
+Indexes and keys are read from the current database. On Native 4.0.5,
+`M$SYS_INDEXES.RDB_KIND` distinguishes primary, unique and ordinary indexes.
+The listener joins index columns by table and index ID, in key order.
+It retains unique nonzero index OIDs where possible and assigns distinct
+OIDs to Cluster indexes that share ID zero. Primary and unique keys appear
+in `pg_constraint` as well as `pg_index`. Older engines use legacy metadata.
+
+TAG indexes appear on the user table only when every indexed column maps
+through `M$SYS_TAG_COLUMNS`. The internal META key is hidden. A tag name can
+repeat across measurements, so it does not identify a unique row in pgwire.
+Native JDBC and ODBC continue to report the logical TAG key.
+
+`pg_attribute.attnotnull` includes implicit constraints on tag names,
+base times and summarized values. AUTO_INCREMENT is reported as identity
+`BY DEFAULT` (`attidentity = 'd'`, `information_schema.columns.is_identity = 'YES'`).
+Generated PostgreSQL DDL describes the visible schema and does not encode
+Machbase-specific TAG storage options.
 
 Any other `SELECT` / `WITH` statement that reads a PostgreSQL system catalog
 (`pg_catalog.*`, `information_schema.*`, or a well-known unqualified name such
@@ -330,8 +332,7 @@ Metadata queries of the following clients are recognized and answered from
 Machbase metadata (verified with pgJDBC 42.7.8 and psql 14):
 
 - JDBC `DatabaseMetaData`: `getCatalogs`, `getSchemas`, `getTables`,
-  `getColumns`, `getPrimaryKeys` (primary key columns, and the tag name
-  column of a tag table),
+  `getColumns`, `getPrimaryKeys` (row keys in declared order),
   `getImportedKeys` / `getExportedKeys` (always empty), `getBestRowIdentifier`,
   and `getTypeInfo`.
 - psql: `\dt [pattern]`, `\d name`, `\d+ name`, `\dn`, `\l`, and `\du`. The

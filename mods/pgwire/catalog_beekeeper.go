@@ -320,10 +320,13 @@ func (s *session) machbaseDDL(t tableInfo) (string, *pgError) {
 		}
 		sb.WriteString("  " + quoteIdent(pgColumnName(c.name)) + " " + machTypeName(c))
 		switch {
-		case c.flag&(colFlagTagName|colFlagPrimaryKey) != 0:
+		case c.attrs.PrimaryKey:
 			sb.WriteString(" PRIMARY KEY")
 		case c.flag&colFlagNotNull != 0:
 			sb.WriteString(" NOT NULL")
+		}
+		if c.attrs.AutoIncrement {
+			sb.WriteString(" AUTO_INCREMENT")
 		}
 		switch {
 		case c.flag&colFlagBasetime != 0:
