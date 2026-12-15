@@ -180,7 +180,7 @@ func TestShowLicense(t *testing.T) {
 		expectFunc: func(values [][]any) {
 			row := values[0]
 			require.Equal(t, "00000000", row[0])
-			require.Equal(t, "COMMUNITY", row[1])
+			require.Equal(t, "EXPRESS", row[1])
 			require.Equal(t, "NONE", row[2])
 			require.Equal(t, "NONE", row[3])
 			require.Equal(t, "KR", row[4])
