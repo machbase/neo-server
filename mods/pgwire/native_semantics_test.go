@@ -234,3 +234,41 @@ func TestMachnetBooleanIntegers(t *testing.T) {
 	require.Equal(t, oidBool, r.FieldDescriptions[0].DataTypeOID)
 	require.Equal(t, [][]string{{"f"}, {"t"}, {"f"}, {"t"}, {"f"}, {"t"}}, toMetaResult(t, r).rows)
 }
+
+// JDBC sends local timestamps as OID 1114 even for wall times that never
+// occurred in the session zone. Do not normalize them through an instant.
+func TestNativeLocalTimestamp(t *testing.T) {
+	ts := startMachServer(t)
+	c := ts.pgxConnect(t, 0).PgConn()
+	ctx := testCtx(t)
+	_, err := execSimple(c, "CREATE LOG TABLE pgwall(id INTEGER, v TIMESTAMP(9) WITHOUT TIME ZONE, dt TIMESTAMP WITH TIME ZONE)")
+	require.NoError(t, err)
+	defer execSimple(c, "DROP TABLE pgwall")
+	_, err = execSimple(c, "SET TIME ZONE 'UTC'")
+	require.NoError(t, err)
+	desc, err := c.Prepare(ctx, "wall", "INSERT INTO pgwall VALUES($1,$2,TO_DATE('2024-05-06T16:30:00Z'))", nil)
+	require.NoError(t, err)
+	require.Equal(t, []uint32{oidInt4, oidTimestamp}, desc.ParamOIDs)
+	for i, v := range []string{"1999-12-31 23:59:59.999999", "2024-03-10 02:30:00.123456"} {
+		r := c.ExecPrepared(ctx, "wall", [][]byte{[]byte{byte('1' + i)}, []byte(v)}, nil, nil).Read()
+		require.NoError(t, r.Err)
+	}
+	_, err = execSimple(c, "INSERT INTO pgwall VALUES(3,'1999-12-31 23:59:59.999999999',NULL)")
+	require.NoError(t, err)
+	for _, zone := range []string{"UTC", "+09:00"} {
+		_, err = execSimple(c, "SET TIME ZONE '"+zone+"'")
+		require.NoError(t, err)
+		r := c.ExecParams(ctx, "SELECT v,dt FROM pgwall ORDER BY id", nil, nil, nil, nil).Read()
+		require.NoError(t, r.Err)
+		require.Len(t, r.Rows, 3)
+		require.Equal(t, oidTimestamp, r.FieldDescriptions[0].DataTypeOID)
+		require.Equal(t, oidTimestamptz, r.FieldDescriptions[1].DataTypeOID)
+		require.Equal(t, "1999-12-31 23:59:59.999999", string(r.Rows[0][0]))
+		require.Equal(t, "2024-03-10 02:30:00.123456", string(r.Rows[1][0]))
+		require.Equal(t, r.Rows[0][0], r.Rows[2][0])
+		b := c.ExecParams(ctx, "SELECT v FROM pgwall WHERE id=3", nil, nil, nil, []int16{1}).Read()
+		require.NoError(t, b.Err)
+		require.Len(t, b.Rows, 1)
+		require.Equal(t, []byte{255, 255, 255, 255, 255, 255, 255, 255}, b.Rows[0][0])
+	}
+}

@@ -1057,7 +1057,7 @@ func (s *session) copyTo(cs *copyStmt) (string, *pgError) {
 		oids[i] = pgTypeOf(c).OID
 	}
 	s.be.Send(&pgproto3.CopyOutResponse{OverallFormat: byte(cs.format.code()), ColumnFormatCodes: formats})
-	out := &copyOut{s: s, cs: cs, text: textEncoder{loc: s.params.loc}, bin: binaryEncoder{m: s.typeMap}}
+	out := &copyOut{s: s, cs: cs, oids: oids, text: textEncoder{loc: s.params.loc}, bin: binaryEncoder{m: s.typeMap}}
 	switch {
 	case cs.format == copyBinary:
 		hdr := append([]byte(nil), binaryCopySignature...)
@@ -1109,6 +1109,7 @@ func (s *session) copyTo(cs *copyStmt) (string, *pgError) {
 }
 
 type copyOut struct {
+	oids    []uint32
 	s       *session
 	cs      *copyStmt
 	text    textEncoder
@@ -1131,7 +1132,11 @@ func (o *copyOut) send(data []byte) *pgError {
 func (o *copyOut) encodeTextRow(buf []byte, row []any) ([]byte, error) {
 	vals := make([]any, len(row))
 	for i, v := range row {
-		b, err := o.text.encode(v)
+		var oid uint32
+		if i < len(o.oids) {
+			oid = o.oids[i]
+		}
+		b, err := o.text.encodeColumn(v, oid)
 		if err != nil {
 			return nil, err
 		}

@@ -80,6 +80,8 @@ func pgTypeOf(col Column) pgType {
 		return pgType{OID: oidBool, Size: 1, TypeMod: -1}
 	case api.SqlTypeDate:
 		return pgType{OID: oidDate, Size: 4, TypeMod: -1}
+	case api.SqlTypeLocalTimestamp:
+		return pgType{OID: oidTimestamp, Size: 8, TypeMod: int32(min(6, max(0, col.Scale)))}
 	case api.SqlTypeTime:
 		return pgType{OID: oidTime, Size: 8, TypeMod: int32(min(6, max(0, col.Scale)))}
 	case api.SqlTypeInt16:
@@ -145,6 +147,19 @@ func pgColumnName(name string) string {
 // textEncoder encodes Machbase values in the PG text format.
 type textEncoder struct {
 	loc *time.Location
+}
+
+// Native civil values are ISO strings. Truncate sub-microsecond digits
+// before emitting text or COPY, including timestamps before the PG epoch.
+func (te *textEncoder) encodeColumn(v any, oid uint32) ([]byte, error) {
+	b, err := te.encode(v)
+	if oid == oidTimestamp && len(b) > 26 {
+		b = b[:26]
+	}
+	if oid == oidTime && len(b) > 15 {
+		b = b[:15]
+	}
+	return b, err
 }
 
 // encode returns the text representation of v, or nil for NULL.

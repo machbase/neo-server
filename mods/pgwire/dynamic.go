@@ -18,7 +18,7 @@ var inputTypes = map[uint32]inputType{
 	oidInt2: {api.SqlTypeInt16, "SHORT"}, oidInt4: {api.SqlTypeInt32, "INTEGER"}, oidInt8: {api.SqlTypeInt64, "LONG"},
 	oidFloat4: {api.SqlTypeFloat, "FLOAT"}, oidFloat8: {api.SqlTypeDouble, "DOUBLE"}, oidNumeric: {api.SqlTypeDecimal, "DECIMAL(65,30)"},
 	oidBool: {api.SqlTypeBoolean, "BOOLEAN"}, oidDate: {api.SqlTypeDate, "DATE"}, oidTime: {api.SqlTypeTime, "TIME"},
-	oidTimestamp: {api.SqlTypeDatetime, "DATETIME"}, oidTimestamptz: {api.SqlTypeDatetime, "DATETIME"},
+	oidTimestamp: {api.SqlTypeLocalTimestamp, "TIMESTAMP WITHOUT TIME ZONE"}, oidTimestamptz: {api.SqlTypeDatetime, "DATETIME"},
 	oidBytea: {api.SqlTypeBinary, "BINARY"},
 	oidText:  {api.SqlTypeString, "VARCHAR(32767)"}, oidVarchar: {api.SqlTypeString, "VARCHAR(32767)"},
 }

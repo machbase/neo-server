@@ -132,7 +132,10 @@ func machbaseType(toks []token, i int) (string, int) {
 		if punct(k, "(") && k+2 < len(toks) && toks[k+1].Kind == tokNumber && punct(k+2, ")") {
 			k += 3
 		}
-		if (word(k, "with") || word(k, "without")) && word(k+1, "time") && word(k+2, "zone") {
+		if word(k, "without") && word(k+1, "time") && word(k+2, "zone") {
+			return "", i
+		}
+		if word(k, "with") && word(k+1, "time") && word(k+2, "zone") {
 			k += 3
 		}
 		return "DATETIME", k

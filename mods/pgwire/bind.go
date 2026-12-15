@@ -31,6 +31,8 @@ func paramOIDOf(p Param) uint32 {
 		return oidBool
 	case api.SqlTypeDate:
 		return oidDate
+	case api.SqlTypeLocalTimestamp:
+		return oidTimestamp
 	case api.SqlTypeTime:
 		return oidTime
 	case api.SqlTypeInt16:
@@ -100,13 +102,13 @@ func (s *session) decodeParam(idx int, oid uint32, format int16, src []byte) (an
 		return nil, newError(code, "invalid value for parameter $%d of type %s: %v", idx+1, typ.Name, err)
 	}
 	switch oid {
-	case oidTimestamp, oidDate:
-		// Values without a time zone are wall-clock times in the session
-		// time zone, as PostgreSQL converts them to timestamptz.
+	case oidDate:
+		// Keep timestamp fields unchanged until bindArg knows the destination.
+		// A date can still use session midnight when that day exists.
 		if t, ok := v.(time.Time); ok {
 			local := wallClockIn(t, s.params.loc)
 			// A civil date can be skipped entirely by a zone transition.
-			if oid != oidDate || local.Format(time.DateOnly) == t.Format(time.DateOnly) {
+			if local.Format(time.DateOnly) == t.Format(time.DateOnly) {
 				v = local
 			}
 		}
@@ -143,6 +145,8 @@ func (s *session) bindArg(idx int, v any, srcOID uint32, target Param) (BindArg,
 			target.Type = api.SqlTypeBoolean
 		case oidDate:
 			target.Type = api.SqlTypeDate
+		case oidTimestamp:
+			target.Type = api.SqlTypeLocalTimestamp
 		case oidTime:
 			target.Type = api.SqlTypeTime
 		}
@@ -168,6 +172,17 @@ func (s *session) bindArg(idx int, v any, srcOID uint32, target Param) (BindArg,
 			return BindArg{Type: target.Type, Value: d.Format(time.DateOnly)}, nil
 		case string:
 			return BindArg{Type: target.Type, Value: d}, nil
+		}
+		return mismatch()
+	case api.SqlTypeLocalTimestamp:
+		switch t := v.(type) {
+		case time.Time:
+			if srcOID == oidTimestamptz {
+				return mismatch()
+			}
+			return BindArg{Type: target.Type, Value: t.Format("2006-01-02 15:04:05.000000")}, nil
+		case string:
+			return BindArg{Type: api.SqlTypeString, Value: t}, nil
 		}
 		return mismatch()
 	case api.SqlTypeTime:
@@ -240,7 +255,7 @@ func (s *session) bindArg(idx int, v any, srcOID uint32, target Param) (BindArg,
 	case api.SqlTypeDatetime:
 		switch val := v.(type) {
 		case time.Time:
-			if srcOID == oidDate && val.Location() != s.params.loc {
+			if srcOID == oidTimestamp || srcOID == oidDate && val.Location() != s.params.loc {
 				val = wallClockIn(val, s.params.loc)
 			}
 			return BindArg{Type: target.Type, Value: val}, nil
@@ -637,6 +652,14 @@ func (be *binaryEncoder) encode(v any, oid uint32) ([]byte, error) {
 			}
 			us := int64(tm.Hour()*3600+tm.Minute()*60+tm.Second())*1000000 + int64(tm.Nanosecond()/1000)
 			return binary.BigEndian.AppendUint64(nil, uint64(us)), nil
+		}
+	case oidTimestamp:
+		if text, ok := v.(string); ok {
+			t, err := time.Parse(time.DateTime, text)
+			if err != nil {
+				return nil, err
+			}
+			return be.m.Encode(oid, pgtype.BinaryFormatCode, truncateMicros(t), nil)
 		}
 	case oidTimestamptz:
 		switch t := v.(type) {

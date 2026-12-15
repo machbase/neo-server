@@ -189,7 +189,7 @@ var pgTypeNames = []struct {
 	{"bool", oidBool}, {"bytea", oidBytea}, {"int8", oidInt8}, {"int2", oidInt2},
 	{"int4", oidInt4}, {"text", oidText}, {"oid", oidOID}, {"json", oidJSON},
 	{"float4", oidFloat4}, {"float8", oidFloat8}, {"inet", oidInet},
-	{"varchar", oidVarchar}, {"timestamptz", oidTimestamptz}, {"numeric", oidNumeric},
+	{"varchar", oidVarchar}, {"timestamp", oidTimestamp}, {"timestamptz", oidTimestamptz}, {"numeric", oidNumeric},
 	{"_int2", oidInt2Array}, {"_int4", oidInt4Array}, {"_int8", oidInt8Array},
 	{"_float4", oidFloat4Array}, {"_float8", oidFloat8Array}, {"_numeric", oidNumericArr},
 }

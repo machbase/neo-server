@@ -769,6 +769,8 @@ func formatPgType(t pgType) string {
 			return "character varying(" + strconv.Itoa(int(t.TypeMod-4)) + ")"
 		}
 		return "character varying"
+	case oidTimestamp:
+		return "timestamp without time zone"
 	case oidTime:
 		return "time without time zone"
 	case oidDate:
