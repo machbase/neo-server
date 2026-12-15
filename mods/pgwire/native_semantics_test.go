@@ -200,3 +200,37 @@ func TestMachnetTypedNullAndReuse(t *testing.T) {
 		require.Equal(t, [][][]byte{{{0, 0, 0, 0, 0, 0, 0, 2 * in}}}, r.Rows)
 	}
 }
+
+func TestMachnetBooleanIntegers(t *testing.T) {
+	ts := startMachServer(t)
+	ctx := testCtx(t)
+	c := ts.pgxConnect(t, 0).PgConn()
+	_, err := execSimple(c, "CREATE TABLE pg_bool_int(id INTEGER PRIMARY KEY,flag BOOLEAN DEFAULT 0)")
+	require.NoError(t, err)
+	defer execSimple(c, "DROP TABLE pg_bool_int")
+	for i, oid := range []uint32{oidInt2, oidInt4, oidInt8} {
+		name := string(rune('a' + i))
+		_, err := c.Prepare(ctx, name, "INSERT INTO pg_bool_int(id,flag) VALUES($1,$2)", []uint32{oidInt4, oid})
+		require.NoError(t, err)
+		for _, v := range []string{"0", "2", "1"} {
+			id := []byte{byte('1' + i), v[0]}
+			r := c.ExecPrepared(ctx, name, [][]byte{id, []byte(v)}, nil, nil).Read()
+			if v == "2" {
+				require.Error(t, r.Err)
+				continue
+			}
+			require.NoError(t, r.Err)
+		}
+		r := c.ExecParams(ctx, "SELECT COUNT(*) FROM pg_bool_int WHERE flag=$1", [][]byte{[]byte("1")}, []uint32{oid}, nil, nil).Read()
+		require.NoError(t, r.Err)
+		require.Equal(t, string(rune('1'+i)), string(r.Rows[0][0]))
+	}
+	for _, oid := range []uint32{oidFloat4, oidFloat8, oidNumeric} {
+		r := c.ExecParams(ctx, "INSERT INTO pg_bool_int(id,flag) VALUES(90,$1)", [][]byte{[]byte("1.0")}, []uint32{oid}, nil, nil).Read()
+		require.Error(t, r.Err)
+	}
+	r := c.ExecParams(ctx, "SELECT flag FROM pg_bool_int ORDER BY id", nil, nil, nil, nil).Read()
+	require.NoError(t, r.Err)
+	require.Equal(t, oidBool, r.FieldDescriptions[0].DataTypeOID)
+	require.Equal(t, [][]string{{"f"}, {"t"}, {"f"}, {"t"}, {"f"}, {"t"}}, toMetaResult(t, r).rows)
+}

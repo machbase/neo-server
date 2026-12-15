@@ -127,6 +127,12 @@ For example, two JDBC setInt calls on `SELECT ? + ?` return an int8 result.
 Use setNull with a specific type for a typed NULL. Unresolved NULL inputs
 can produce `42P18`. Prefer the default extended query mode for typed binds.
 
+For a BOOLEAN column, integer parameters (int2, int4 and int8) can supply
+0 for false or 1 for true on engines supporting integer BOOLEAN input.
+Other integers, floating point and numeric parameters are rejected. BOOLEAN
+results retain OID 16. Use a boolean parameter when connecting to an older
+engine.
+
 Empty VARCHAR and binary binds remain distinct from NULL. A storage type
 that cannot represent an empty value can return error 2233. In simple mode
 a direct empty string in INSERT VALUES or an UPDATE assignment is sent as

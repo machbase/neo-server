@@ -155,6 +155,9 @@ func (s *session) bindArg(idx int, v any, srcOID uint32, target Param) (BindArg,
 		switch b := v.(type) {
 		case bool:
 			return BindArg{Type: target.Type, Value: b}, nil
+		case int16, int32, int64:
+			// Keep the source integer for native BOOLEAN range validation.
+			return BindArg{Type: api.SqlTypeInt64, Value: b}, nil
 		case string:
 			return BindArg{Type: api.SqlTypeString, Value: b}, nil
 		}
