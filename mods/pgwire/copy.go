@@ -2,11 +2,12 @@ package pgwire
 
 // COPY FROM STDIN and COPY TO STDOUT.
 //
-// COPY FROM STDIN writes rows with the Machbase append protocol on a
-// separate connection of the session user, because Machbase closes the
-// connection when the server rejects appended data. The rows are not part of
-// the session transaction. COPY TO STDOUT runs a SELECT on the session
-// connection and streams the rows in CopyData messages.
+// COPY FROM STDIN writes rows with the Machbase append protocol on the
+// session connection, which stays usable after the server rejects appended
+// data. In legacy cancellation mode it uses a separate connection of the
+// session user instead. The rows are not part of the session transaction.
+// COPY TO STDOUT runs a SELECT on the session connection and streams the rows
+// in CopyData messages.
 
 import (
 	"bytes"
