@@ -134,7 +134,6 @@ func TestMachnetConn(t *testing.T) {
 	db, err := machConnector()(ctx, "SYS", "manager")
 	require.NoError(t, err)
 	require.True(t, db.Alive())
-	require.NotZero(t, db.SessionID())
 
 	res, err := db.Exec(ctx, "CREATE TABLE mn_log (id INTEGER, name VARCHAR(20))")
 	require.NoError(t, err)

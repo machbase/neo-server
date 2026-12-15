@@ -127,6 +127,8 @@ func errFailedTx() *pgError {
 func (s *session) handleExtended(msg pgproto3.FrontendMessage) *pgError {
 	switch m := msg.(type) {
 	case *pgproto3.Parse:
+		s.setRunning(true)
+		defer s.setRunning(false)
 		return s.handleParse(m)
 	case *pgproto3.Bind:
 		return s.handleBind(m)

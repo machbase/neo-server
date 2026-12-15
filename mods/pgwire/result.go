@@ -158,6 +158,9 @@ func (s *session) sendRowsFrom(res Result, w *rowWriter, max int64) (int64, bool
 	ctx := context.Background()
 	var count int64
 	for max <= 0 || count < max {
+		if s.cancelRows.Load() {
+			return count, false, newError(codeQueryCanceled, "canceling statement due to user request")
+		}
 		row, err := res.Next(ctx)
 		if err != nil {
 			return count, false, s.engineError(err)

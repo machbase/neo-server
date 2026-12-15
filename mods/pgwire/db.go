@@ -65,13 +65,16 @@ type Prepared interface {
 	Close() error
 }
 
+// QueryCanceler is optional for third-party connectors and older engines.
+type QueryCanceler interface {
+	SupportsCancel() bool
+	Cancel(context.Context) error
+}
+
 // DBConn is a dedicated Machbase connection bound to one PG session.
 type DBConn interface {
 	Exec(ctx context.Context, sql string) (Result, error)
 	Prepare(ctx context.Context, sql string) (Prepared, error)
-	// SessionID returns the Machbase session id used by
-	// ALTER SYSTEM CANCEL SESSION, or 0 if it is unknown.
-	SessionID() uint64
 	// Alive reports whether the connection can still be used.
 	Alive() bool
 	// Append opens an appender that writes rows to the named columns of
@@ -214,8 +217,17 @@ func (c *machnetConn) Prepare(ctx context.Context, sql string) (Prepared, error)
 	return &machnetPrepared{conn: c, sql: sql, primary: stmt, cols: cols, params: params, typ: typ}, nil
 }
 
-func (c *machnetConn) SessionID() uint64 {
-	return c.conn.SessionID()
+// Support is negotiated by the connected engine, including after failover.
+func (c *machnetConn) SupportsCancel() bool {
+	return c.conn.SupportsCancel()
+}
+
+func (c *machnetConn) Cancel(ctx context.Context) error {
+	return c.conn.Cancel(ctx)
+}
+
+func (c *machnetConn) abort() {
+	_ = c.conn.Abort()
 }
 
 func (c *machnetConn) Alive() bool {

@@ -80,7 +80,7 @@ TLS uses the server certificate of machbase-neo. Only protocol 3.0 is supported.
   `"$user"`, the login user name (case-insensitive, quoted or not), or
   `public` (an alias of the login user's schema); additional entries after it
   are accepted and ignored. Other values fail with `0A000`.
-- `statement_timeout` is supported (startup parameter, `SET`, `RESET`,
+- When the engine supports native cancellation, `statement_timeout` is supported (startup parameter, `SET`, `RESET`,
   `SHOW`). A bare number is milliseconds; units `us`, `ms`, `s`, `min`, `h`,
   `d` are accepted. A statement (including COPY) running longer is canceled
   with `57014` "canceling statement due to statement timeout"; the session
@@ -237,9 +237,8 @@ COPY (select name, value from example where name = 'tag1') TO STDOUT BINARY
   ignored. The legacy (pre-9.0) option syntax is accepted too.
 - Not supported (`0A000`): server files and `PROGRAM`, `WHERE`, `FORCE_*`,
   `DEFAULT`, `OIDS`, other encodings.
-- `COPY FROM` appends on a separate Machbase connection that lasts as long as
-  the COPY, because Machbase closes a connection on a server-side append
-  error. The PG session stays usable after any COPY error.
+- `COPY FROM` uses the session connection and drains the APPEND response
+  before the next query.
 - `COPY FROM` is **not transactional** (Append is not), even inside
   `BEGIN ... COMMIT`: a failed COPY may have stored part of the rows. The error
   detail reports how many rows were sent.
@@ -523,7 +522,16 @@ The Npgsql and Grafana checks run as Docker tests (`TestDockerNpgsql`,
   statements, timeouts.
 - Logs: session start/end and errors at `DEBUG`, query text at `TRACE`.
 - `CancelRequest` is supported (pgx context cancel, JDBC `Statement.cancel`,
-  psycopg `cancel()`).
+  psycopg `cancel()`) with the engine's native cancellation: the session's
+  cancel key and request id are sent on a separate socket, without another
+  login or retained password. With an engine that does not negotiate native
+  cancellation the listener sends a `0A000` notice at login, ignores
+  CancelRequest, returns false for `pg_cancel_backend()`, and rejects positive
+  `statement_timeout` values with `0A000`.
+- When the client connection is lost (EOF or socket error), the running
+  statement is canceled and the engine connection is closed; messages not yet
+  processed are discarded. A `Terminate` message is processed in order, after
+  the messages sent before it, as in PostgreSQL.
 - On shutdown, idle sessions receive `57P01`; running statements are canceled
   after a 5 second grace period.
 
