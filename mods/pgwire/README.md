@@ -532,6 +532,10 @@ The Npgsql and Grafana checks run as Docker tests (`TestDockerNpgsql`,
 - Logs: session start/end and errors at `DEBUG`, query text at `TRACE`.
 - With native or legacy cancellation enabled, `CancelRequest` is supported (pgx context cancel, JDBC `Statement.cancel`,
   psycopg `cancel()`).
+- When the client connection is lost (EOF or socket error), the running
+  statement is canceled and the engine connection is closed; messages not yet
+  processed are discarded. A `Terminate` message is processed in order, after
+  the messages sent before it, as in PostgreSQL.
 - On shutdown, idle sessions receive `57P01`; running statements are canceled
   after a 5 second grace period.
 

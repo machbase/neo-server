@@ -14,7 +14,22 @@ import (
 )
 
 func TestMachnetCopy(t *testing.T) {
-	ts := startMachServer(t)
+	// The legacy mode appends on a separate connection; otherwise COPY FROM
+	// uses the session connection, which must survive server-side rejections.
+	for _, legacy := range []bool{true, false} {
+		name := "session connection"
+		if legacy {
+			name = "legacy cancel"
+		}
+		t.Run(name, func(t *testing.T) { testMachnetCopy(t, legacy) })
+	}
+}
+
+func testMachnetCopy(t *testing.T, allowLegacyCancel bool) {
+	ts := startTestServer(t, func(c *Config) {
+		c.Connector = machConnector()
+		c.AllowLegacyCancel = allowLegacyCancel
+	})
 	ctx := context.Background()
 	conn := ts.pgxConnect(t, pgx.QueryExecModeCacheStatement)
 	for _, q := range []string{

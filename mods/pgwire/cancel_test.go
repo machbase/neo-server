@@ -3,10 +3,14 @@ package pgwire
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/machbase/neo-client/v2/api"
 	"github.com/machbase/neo-client/v2/machnet"
 	"github.com/stretchr/testify/require"
 )
@@ -221,4 +225,237 @@ func TestChallengeAndPGCancel(t *testing.T) {
 	require.NoError(t, err)
 	_, err = execSimple(conn, "select 1")
 	require.NoError(t, err)
+}
+
+// nativeDB is a fake engine connection that negotiated native cancellation.
+type nativeDB struct {
+	*fakeDB
+	cancels  atomic.Int32
+	canceled chan struct{}
+	aborted  atomic.Bool
+}
+
+func (d *nativeDB) SupportsCancel() bool { return true }
+func (d *nativeDB) Cancel(context.Context) error {
+	if d.cancels.Add(1) == 1 {
+		close(d.canceled)
+	}
+	return nil
+}
+func (d *nativeDB) abort() { d.aborted.Store(true) }
+
+func startNativeServer(t *testing.T, exec func(d *nativeDB, sql string) (Result, error)) (*testServer, chan *nativeDB) {
+	t.Helper()
+	dbs := make(chan *nativeDB, 4)
+	ts := startTestServer(t, func(c *Config) {
+		c.AllowLegacyCancel = false
+		orig := c.Connector
+		c.Connector = func(ctx context.Context, u, p string) (DBConn, error) {
+			base, err := orig(ctx, u, p)
+			if err != nil {
+				return nil, err
+			}
+			d := &nativeDB{fakeDB: base.(*fakeDB), canceled: make(chan struct{})}
+			d.exec = func(sql string) (Result, error) { return exec(d, sql) }
+			dbs <- d
+			return d, nil
+		}
+	})
+	return ts, dbs
+}
+
+// blockingResult returns one row, then blocks the next fetch until the
+// statement is canceled, as a client-side fetch buffer does.
+type blockingResult struct {
+	fakeResult
+	db *nativeDB
+}
+
+func (r *blockingResult) Next(ctx context.Context) ([]any, error) {
+	if r.pos > 0 {
+		select {
+		case <-r.db.canceled:
+		case <-time.After(4 * time.Second):
+			return nil, errors.New("cancel was not received")
+		}
+	}
+	r.pos++
+	return []any{int32(r.pos)}, nil
+}
+
+func TestNativeCancelStopsRowStream(t *testing.T) {
+	streaming := make(chan struct{})
+	ts, _ := startNativeServer(t, func(d *nativeDB, sql string) (Result, error) {
+		if sql == "select stream" {
+			close(streaming)
+			return &blockingResult{db: d, fakeResult: fakeResult{kind: "select",
+				cols: []Column{{Name: "N", Type: api.SqlTypeInt32}}}}, nil
+		}
+		return defaultExec(sql)
+	})
+	conn := ts.mustConnect(t)
+	result := make(chan error, 1)
+	go func() { _, err := execSimple(conn, "select stream"); result <- err }()
+	<-streaming
+	require.NoError(t, conn.CancelRequest(testCtx(t)))
+	require.Equal(t, codeQueryCanceled, pgErrCode(<-result))
+	_, err := execSimple(conn, "select * from t")
+	require.NoError(t, err)
+}
+
+func TestNativeStaleCancelIgnored(t *testing.T) {
+	entered := make(chan struct{})
+	ts, dbs := startNativeServer(t, func(d *nativeDB, sql string) (Result, error) {
+		if sql == "select slow" {
+			close(entered)
+			select {
+			case <-d.canceled:
+				return nil, &DBError{Code: machbaseQueryCanceledCode, Message: "canceled"}
+			case <-time.After(4 * time.Second):
+				return nil, errors.New("cancel was not received")
+			}
+		}
+		return defaultExec(sql)
+	})
+	conn := ts.mustConnect(t)
+	d := <-dbs
+	var sess *session
+	ts.srv.mu.Lock()
+	for s := range ts.srv.sessions {
+		sess = s
+	}
+	ts.srv.mu.Unlock()
+
+	// A cancel observed for a finished statement must not hit the next one.
+	_, err := execSimple(conn, "select * from t")
+	require.NoError(t, err)
+	sess.execMu.Lock()
+	stale := sess.stmtSeq
+	sess.execMu.Unlock()
+	result := make(chan error, 1)
+	go func() { _, err := execSimple(conn, "select slow"); result <- err }()
+	<-entered
+	sess.cancelGeneration(stale)
+	sess.cancelGeneration(0)
+	require.Zero(t, d.cancels.Load())
+
+	require.NoError(t, conn.CancelRequest(testCtx(t)))
+	require.Equal(t, codeQueryCanceled, pgErrCode(<-result))
+	require.EqualValues(t, 1, d.cancels.Load())
+}
+
+func TestNativeTerminateRunsQueuedQuery(t *testing.T) {
+	done := make(chan bool, 1)
+	ts, dbs := startNativeServer(t, func(d *nativeDB, sql string) (Result, error) {
+		if sql == "insert queued" {
+			time.Sleep(50 * time.Millisecond)
+			done <- !d.aborted.Load()
+			return &fakeResult{kind: "insert", affected: 1}, nil
+		}
+		return defaultExec(sql)
+	})
+	c := ts.rawConnect(t)
+	d := <-dbs
+	// Messages sent before Terminate run in order, as in PostgreSQL.
+	c.send(t, &pgproto3.Query{String: "insert queued"}, &pgproto3.Terminate{})
+	select {
+	case ok := <-done:
+		require.True(t, ok, "the engine connection was aborted before the queued query finished")
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued query was not executed")
+	}
+	require.Eventually(t, d.isClosed, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestNativeDisconnectAbortsRunningQuery(t *testing.T) {
+	entered := make(chan struct{})
+	ts, dbs := startNativeServer(t, func(d *nativeDB, sql string) (Result, error) {
+		if sql == "select slow" {
+			close(entered)
+			<-d.canceled
+			return nil, &DBError{Code: machbaseQueryCanceledCode, Message: "canceled"}
+		}
+		return defaultExec(sql)
+	})
+	c := ts.rawConnect(t)
+	d := <-dbs
+	c.send(t, &pgproto3.Query{String: "select slow"})
+	<-entered
+	require.NoError(t, c.conn.Close())
+	require.Eventually(t, func() bool { return d.cancels.Load() == 1 && d.aborted.Load() },
+		2*time.Second, 10*time.Millisecond)
+}
+
+func TestUnsupportedCancelStartup(t *testing.T) {
+	ts := startTestServer(t, func(c *Config) { c.AllowLegacyCancel = false })
+	host := "postgres://sys:manager@" + ts.addr + "/machbase?sslmode=disable"
+
+	_, err := ts.connect(t, host+"&statement_timeout=100")
+	require.Equal(t, codeFeatureNotSupported, pgErrCode(err))
+
+	cfg, err := pgconn.ParseConfig(host + "&statement_timeout=0")
+	require.NoError(t, err)
+	var notices []string
+	cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) { notices = append(notices, n.Code) }
+	conn, err := pgconn.ConnectConfig(testCtx(t), cfg)
+	require.NoError(t, err)
+	defer conn.Close(context.Background())
+	require.Equal(t, []string{codeFeatureNotSupported}, notices)
+	for _, q := range []string{"SET statement_timeout = 0", "RESET statement_timeout", "SHOW statement_timeout"} {
+		_, err = execSimple(conn, q)
+		require.NoError(t, err, q)
+	}
+	var pid uint32
+	ts.srv.mu.Lock()
+	for s := range ts.srv.sessions {
+		pid = s.pid
+	}
+	ts.srv.mu.Unlock()
+	res, err := execSimple(conn, fmt.Sprintf("SELECT pg_cancel_backend(%d)", pid))
+	require.NoError(t, err)
+	require.Equal(t, "f", string(res[0].Rows[0][0]))
+}
+
+func TestLegacyCancelLostControlConnection(t *testing.T) {
+	entered := make(chan struct{})
+	var logins atomic.Int32
+	var session *fakeDB
+	ts := startTestServer(t, func(c *Config) {
+		orig := c.Connector
+		c.Connector = func(ctx context.Context, u, p string) (DBConn, error) {
+			base, err := orig(ctx, u, p)
+			if err != nil {
+				return nil, err
+			}
+			db := base.(*fakeDB)
+			if logins.Add(1) == 1 {
+				session = db
+				db.exec = func(sql string) (Result, error) {
+					if sql == "select slow" {
+						close(entered)
+						time.Sleep(2 * time.Second)
+					}
+					return defaultExec(sql)
+				}
+				return db, nil
+			}
+			// The control connection breaks while delivering the cancel.
+			db.alive = false
+			db.exec = func(string) (Result, error) { return nil, errors.New("connection reset") }
+			return db, nil
+		}
+	})
+	conn := ts.mustConnect(t)
+	result := make(chan error, 1)
+	go func() { _, err := execSimple(conn, "select slow"); result <- err }()
+	<-entered
+	require.NoError(t, conn.CancelRequest(testCtx(t)))
+	// The cancel may still reach a later statement: the session must end.
+	select {
+	case err := <-result:
+		require.Error(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("session was not terminated")
+	}
+	require.Eventually(t, session.isClosed, 3*time.Second, 10*time.Millisecond)
 }

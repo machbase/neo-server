@@ -86,7 +86,9 @@ func (s *session) readFrontend() {
 		if err == nil {
 			msg = ownFrontend(msg)
 		}
-		if terminate || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || isPeerFailure(err) {
+		// Terminate is processed in order, after the messages queued before it,
+		// as PostgreSQL does. Only a lost client invalidates the backend.
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || isPeerFailure(err) {
 			if !s.stopping.Load() {
 				// EOF can precede the queued Query being dispatched. Invalidate
 				// the backend even when there is not yet a running request.
