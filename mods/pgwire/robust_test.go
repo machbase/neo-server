@@ -307,16 +307,15 @@ func TestStopCancelsLongStatement(t *testing.T) {
 				return nil, err
 			}
 			f := db.(*fakeDB)
-			f.sid = 7
+			f.cancel = func() error {
+				close(release)
+				return nil
+			}
 			f.exec = func(sql string) (Result, error) {
-				switch {
-				case sql == "select slow":
+				if sql == "select slow" {
 					close(entered)
 					<-release
 					return nil, &DBError{Code: machbaseQueryCanceledCode, Message: "Query is canceled."}
-				case sql == "ALTER SYSTEM CANCEL SESSION 7":
-					close(release)
-					return &fakeResult{kind: "other"}, nil
 				}
 				return defaultExec(sql)
 			}
@@ -354,15 +353,12 @@ func TestStopWithStuckStatement(t *testing.T) {
 				return nil, err
 			}
 			f := db.(*fakeDB)
-			f.sid = 7
+			f.cancel = func() error { return &DBError{Code: 1, Message: "cancel failed"} }
 			f.exec = func(sql string) (Result, error) {
-				switch {
-				case sql == "select stuck":
+				if sql == "select stuck" {
 					close(entered)
 					<-release
 					return &fakeResult{kind: "other"}, nil
-				case strings.HasPrefix(sql, "ALTER SYSTEM CANCEL SESSION"):
-					return nil, &DBError{Code: 1, Message: "cancel failed"}
 				}
 				return defaultExec(sql)
 			}

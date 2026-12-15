@@ -15,7 +15,6 @@ type cancelMode uint8
 const (
 	cancelUnsupported cancelMode = iota
 	cancelNative
-	cancelLegacy
 )
 
 func supportsNativeCancel(db DBConn) bool {

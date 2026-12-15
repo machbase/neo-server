@@ -13,23 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// COPY FROM appends on the session connection, which must survive
+// server-side rejections.
 func TestMachnetCopy(t *testing.T) {
-	// The legacy mode appends on a separate connection; otherwise COPY FROM
-	// uses the session connection, which must survive server-side rejections.
-	for _, legacy := range []bool{true, false} {
-		name := "session connection"
-		if legacy {
-			name = "legacy cancel"
-		}
-		t.Run(name, func(t *testing.T) { testMachnetCopy(t, legacy) })
-	}
-}
-
-func testMachnetCopy(t *testing.T, allowLegacyCancel bool) {
-	ts := startTestServer(t, func(c *Config) {
-		c.Connector = machConnector()
-		c.AllowLegacyCancel = allowLegacyCancel
-	})
+	ts := startMachServer(t)
 	ctx := context.Background()
 	conn := ts.pgxConnect(t, pgx.QueryExecModeCacheStatement)
 	for _, q := range []string{
@@ -126,8 +113,8 @@ func testMachnetCopy(t *testing.T, allowLegacyCancel bool) {
 		require.ErrorAs(t, err, &pgErr)
 		require.Equal(t, "22P02", pgErr.Code)
 
-		// The server rejects a tag row without a name, which closes the
-		// append connection but not the session.
+		// The server rejects a tag row without a name; the session
+		// connection stays usable.
 		_, err = pc.CopyFrom(ctx, strings.NewReader("\\N\t2024-01-01 00:00:00\t1\n"), "COPY copy_tag FROM STDIN")
 		require.Error(t, err)
 

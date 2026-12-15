@@ -27,8 +27,6 @@ type Config struct {
 	// AllowInsecureRemote allows cleartext passwords over non-TLS
 	// connections from non-loopback peers.
 	AllowInsecureRemote bool
-	// AllowLegacyCancel permits retaining credentials only for older engines.
-	AllowLegacyCancel bool
 	// MaxConns limits concurrent sessions; zero means the default.
 	MaxConns int
 	// Databases lists the accepted database names in addition to an empty

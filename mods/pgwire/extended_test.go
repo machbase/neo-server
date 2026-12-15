@@ -694,7 +694,7 @@ func TestSystemCatalogAggregate(t *testing.T) {
 func TestCancelRequest(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var canceled atomic.Value
+	var canceled atomic.Int32
 	ts := startTestServer(t, func(c *Config) {
 		orig := c.Connector
 		c.Connector = func(ctx context.Context, user, password string) (DBConn, error) {
@@ -703,17 +703,16 @@ func TestCancelRequest(t *testing.T) {
 				return nil, err
 			}
 			f := db.(*fakeDB)
-			f.sid = 42
+			f.cancel = func() error {
+				canceled.Add(1)
+				close(release)
+				return nil
+			}
 			f.exec = func(sql string) (Result, error) {
-				switch {
-				case sql == "select slow":
+				if sql == "select slow" {
 					close(entered)
 					<-release
 					return nil, &DBError{Code: machbaseQueryCanceledCode, Message: "Query is canceled."}
-				case strings.HasPrefix(sql, "ALTER SYSTEM CANCEL SESSION"):
-					canceled.Store(sql)
-					close(release)
-					return &fakeResult{kind: "other"}, nil
 				}
 				return defaultExec(sql)
 			}
@@ -734,7 +733,7 @@ func TestCancelRequest(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("query was not canceled")
 	}
-	require.Equal(t, "ALTER SYSTEM CANCEL SESSION 42", canceled.Load())
+	require.EqualValues(t, 1, canceled.Load())
 	_, err := execSimple(conn, "select * from t")
 	require.NoError(t, err)
 }
@@ -750,20 +749,19 @@ func TestStatementTimeout(t *testing.T) {
 				return nil, err
 			}
 			f := db.(*fakeDB)
-			f.sid = 7
+			f.cancel = func() error {
+				canceled.Add(1)
+				release <- struct{}{}
+				return nil
+			}
 			f.exec = func(sql string) (Result, error) {
-				switch {
-				case sql == "select slow":
+				if sql == "select slow" {
 					select {
 					case <-release:
 						return nil, &DBError{Code: machbaseQueryCanceledCode, Message: "Query is canceled."}
 					case <-time.After(5 * time.Second):
 						return &fakeResult{kind: "other"}, nil
 					}
-				case strings.HasPrefix(sql, "ALTER SYSTEM CANCEL SESSION"):
-					canceled.Add(1)
-					release <- struct{}{}
-					return &fakeResult{kind: "other"}, nil
 				}
 				return defaultExec(sql)
 			}

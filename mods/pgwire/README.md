@@ -22,7 +22,6 @@ and through neo-client / native APIs.
 | `--pg-wire-port` | `5655` | TCP port; `-1` disables the listener |
 | `--pg-wire-listen-host` | `--host` (`127.0.0.1`) | Listen address |
 | `--pg-wire-listen-port` | `--pg-wire-port` | Listen port (overrides `--pg-wire-port`) |
-| `--pg-wire-allow-legacy-cancel` | `false` | Allow password retention and a second login for cancellation on older engines |
 | `--pg-wire-max-conns` | `100` | Max concurrent sessions (`53300` when exceeded) |
 | `--pg-wire-idle-timeout` | `0` | Ends sessions idle outside a transaction (`57P05`); `0` disables |
 | `--pg-wire-idle-in-tx-timeout` | `0` | Ends sessions idle inside a transaction (`25P03`); `0` disables |
@@ -47,13 +46,6 @@ clients look for the socket file `.s.PGSQL.<port>` in the given directory.
 
 The `PgWire` block additionally accepts:
 
-- `AllowLegacyCancel` (bool, default false) permits retaining the password for
-  the session and running `ALTER SYSTEM CANCEL SESSION` on a short-lived
-  authenticated connection when native cancellation is unavailable. Native
-  cancellation always takes precedence. Failures in that path never trigger
-  another login. Without either mechanism the listener warns at login,
-  ignores CancelRequest for SQL, returns false for `pg_cancel_backend()`, and
-  rejects positive `statement_timeout` values with `0A000`.
 - `AllowInsecureRemote` (bool): allow cleartext passwords from non-loopback
   clients without TLS. By default remote clients must use TLS (`sslmode=require`).
 - `Databases` (list): database names accepted in addition to the user name
@@ -88,7 +80,7 @@ TLS uses the server certificate of machbase-neo. Only protocol 3.0 is supported.
   `"$user"`, the login user name (case-insensitive, quoted or not), or
   `public` (an alias of the login user's schema); additional entries after it
   are accepted and ignored. Other values fail with `0A000`.
-- When cancellation is available, `statement_timeout` is supported (startup parameter, `SET`, `RESET`,
+- When the engine supports native cancellation, `statement_timeout` is supported (startup parameter, `SET`, `RESET`,
   `SHOW`). A bare number is milliseconds; units `us`, `ms`, `s`, `min`, `h`,
   `d` are accepted. A statement (including COPY) running longer is canceled
   with `57014` "canceling statement due to statement timeout"; the session
@@ -246,8 +238,7 @@ COPY (select name, value from example where name = 'tag1') TO STDOUT BINARY
 - Not supported (`0A000`): server files and `PROGRAM`, `WHERE`, `FORCE_*`,
   `DEFAULT`, `OIDS`, other encodings.
 - `COPY FROM` uses the session connection and drains the APPEND response
-  before the next query. In legacy cancellation mode it uses a separate
-  authenticated connection for the duration of the COPY.
+  before the next query.
 - `COPY FROM` is **not transactional** (Append is not), even inside
   `BEGIN ... COMMIT`: a failed COPY may have stored part of the rows. The error
   detail reports how many rows were sent.
@@ -530,8 +521,13 @@ The Npgsql and Grafana checks run as Docker tests (`TestDockerNpgsql`,
   auth failures, rejected connections, queries, rows, errors, canceled
   statements, timeouts.
 - Logs: session start/end and errors at `DEBUG`, query text at `TRACE`.
-- With native or legacy cancellation enabled, `CancelRequest` is supported (pgx context cancel, JDBC `Statement.cancel`,
-  psycopg `cancel()`).
+- `CancelRequest` is supported (pgx context cancel, JDBC `Statement.cancel`,
+  psycopg `cancel()`) with the engine's native cancellation: the session's
+  cancel key and request id are sent on a separate socket, without another
+  login or retained password. With an engine that does not negotiate native
+  cancellation the listener sends a `0A000` notice at login, ignores
+  CancelRequest, returns false for `pg_cancel_backend()`, and rejects positive
+  `statement_timeout` values with `0A000`.
 - When the client connection is lost (EOF or socket error), the running
   statement is canceled and the engine connection is closed; messages not yet
   processed are discarded. A `Terminate` message is processed in order, after
