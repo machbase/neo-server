@@ -93,7 +93,13 @@ func TestNativeCancelPolicy(t *testing.T) {
 				require.NoError(t, err)
 			}
 			require.EqualValues(t, 1, connects.Load())
-			require.EqualValues(t, 1, d.calls.Load())
+			if mode == "disconnect" {
+				// pgconn also sends a CancelRequest when the connection breaks,
+				// which may reach the statement before it finishes.
+				require.GreaterOrEqual(t, d.calls.Load(), int32(1))
+			} else {
+				require.EqualValues(t, 1, d.calls.Load())
+			}
 		})
 	}
 }
