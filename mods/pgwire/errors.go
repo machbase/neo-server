@@ -117,6 +117,7 @@ func (e *DBError) Error() string {
 // Codes that cannot be classified reliably are reported as XX000 and the
 // original code is kept in DETAIL.
 var machbaseSQLState = map[int]string{
+	2852: "2201W", 2853: "2201X", 2854: "22015", 2855: "22007", 2856: "22012",
 	machbaseQueryCanceledCode:      codeQueryCanceled,
 	machbaseTxUnsupportedTableCode: codeFeatureNotSupported,
 	machbaseSyntaxErrorCode:        codeSyntaxError,

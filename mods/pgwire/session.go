@@ -362,6 +362,9 @@ func (s *session) startup() (bool, error) {
 		return false, s.fatal(newFatal(codeConnectionFailure, "could not connect to Machbase: %v", err))
 	}
 	s.db = db
+	if perr := s.syncEngineZone(s.params.loc); perr != nil {
+		return false, s.fatal(newFatal(perr.Code, "%s", perr.Message))
+	}
 	s.be.SetMaxBodyLen(s.srv.cfg.MaxMessageSize)
 
 	pid, secret := newCancelKey()
@@ -1005,6 +1008,17 @@ func (s *session) findSavepoint(name string) int {
 	return -1
 }
 
+func (s *session) syncEngineZone(loc *time.Location) *pgError {
+	if engine, ok := s.db.(interface {
+		setEngineZone(context.Context, string) error
+	}); ok {
+		if err := engine.setEngineZone(context.Background(), loc.String()); err != nil {
+			return s.engineError(err)
+		}
+	}
+	return nil
+}
+
 // setParam applies "SET name = value" or "set_config(name, value, false)".
 func (s *session) setParam(name, value string) *pgError {
 	if strings.EqualFold(name, "search_path") {
@@ -1015,9 +1029,16 @@ func (s *session) setParam(name, value string) *pgError {
 			return newError(codeFeatureNotSupported, "statement_timeout requires query cancellation")
 		}
 	}
+	previous := s.params
 	reported, err := s.params.setParam(name, value)
 	if err != nil {
 		return toPgError(err)
+	}
+	if reported == "TimeZone" {
+		if perr := s.syncEngineZone(s.params.loc); perr != nil {
+			s.params = previous
+			return perr
+		}
 	}
 	s.reportParam(reported)
 	return nil
@@ -1035,6 +1056,11 @@ func (s *session) reportParam(name string) {
 }
 
 func (s *session) resetParam(name string) *pgError {
+	if strings.EqualFold(name, "all") || strings.EqualFold(name, "timezone") {
+		if perr := s.syncEngineZone(time.UTC); perr != nil {
+			return perr
+		}
+	}
 	switch strings.ToLower(name) {
 	case "all":
 		s.params = defaultSessionParams()

@@ -528,6 +528,12 @@ func (s *session) parseControl(toks []token) control {
 	case "set":
 		return parseSet(m)
 	case "reset":
+		if _, ok := m.word("time"); ok {
+			if _, ok = m.word("zone"); ok && m.done() {
+				return control{kind: ctlReset, tag: "RESET", name: "timezone"}
+			}
+			return control{}
+		}
 		if _, ok := m.word("all"); ok && m.done() {
 			return control{kind: ctlReset, tag: "RESET", name: "all"}
 		}

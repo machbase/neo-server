@@ -242,6 +242,22 @@ func (s *session) catalogCapabilities() (bool, bool) {
 	return false, false
 }
 
+// Keep the engine's calendar calculations in the same zone as the wire.
+func (c *machnetConn) setEngineZone(ctx context.Context, zone string) error {
+	if !c.conn.SupportsCatalogAttributes() {
+		return nil
+	}
+	// Only validated zone names reach this method.
+	if strings.ContainsAny(zone, "'\\") {
+		return errors.New("invalid time zone name")
+	}
+	r, err := c.Exec(ctx, "ALTER SESSION SET TIMEZONE = '"+zone+"'")
+	if err != nil {
+		return err
+	}
+	return r.Close()
+}
+
 func (c *machnetConn) Alive() bool {
 	return c.conn.IsOpen()
 }

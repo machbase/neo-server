@@ -945,6 +945,7 @@ var pgBaseTypes = []pgTypeRow{
 	{oid: oidBpchar, name: "bpchar", len: -1, category: "S", array: 1014, io: "bpchar", modio: "bpchar", align: "i", storage: "x", collation: 100, desc: "'char(length)' blank-padded string, fixed storage length"},
 	{oid: oidVarchar, name: "varchar", len: -1, category: "S", array: 1015, io: "varchar", modio: "varchar", align: "i", storage: "x", collation: 100, desc: "'varchar(length)' non-blank-padded string, variable storage length"},
 	{oid: oidDate, name: "date", len: 4, byval: true, category: "D", array: 1182, io: "date_", align: "i", storage: "p", desc: "date"},
+	{oid: oidTime, name: "time", len: 8, byval: true, category: "D", array: 1183, io: "time_", modio: "time", align: "d", storage: "p", desc: "time of day"},
 	{oid: oidTimestamp, name: "timestamp", len: 8, byval: true, category: "D", array: 1115, io: "timestamp_", modio: "timestamp", align: "d", storage: "p", desc: "date and time"},
 	{oid: oidTimestamptz, name: "timestamptz", len: 8, byval: true, category: "D", preferred: true, array: 1185, io: "timestamptz_", modio: "timestamptz", align: "d", storage: "p", desc: "date and time with time zone"},
 	{oid: oidNumeric, name: "numeric", len: -1, category: "N", array: oidNumericArr, io: "numeric_", modio: "numeric", align: "i", storage: "m", desc: "'numeric(precision, scale)' arbitrary precision number"},

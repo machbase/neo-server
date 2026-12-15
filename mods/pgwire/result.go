@@ -133,6 +133,10 @@ func (w *rowWriter) send(row []any) *pgError {
 			b, err = w.bin.encode(row[i], w.oids[i])
 		} else {
 			b, err = w.text.encode(row[i])
+			// Match the binary TIME microsecond precision without rolling into tomorrow.
+			if w.oids[i] == oidTime && len(b) > 15 {
+				b = b[:15]
+			}
 		}
 		if err != nil {
 			return newError(codeInternalError, "cannot encode column %q: %v", w.cols[i].Name, err)

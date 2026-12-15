@@ -28,6 +28,12 @@ const (
 // (0) so that drivers send values of any type, usually as text.
 func paramOIDOf(p Param) uint32 {
 	switch p.Type {
+	case api.SqlTypeBoolean:
+		return oidBool
+	case api.SqlTypeDate:
+		return oidDate
+	case api.SqlTypeTime:
+		return oidTime
 	case api.SqlTypeInt16:
 		return oidInt2
 	case api.SqlTypeUInt16, api.SqlTypeInt32:
@@ -99,7 +105,11 @@ func (s *session) decodeParam(idx int, oid uint32, format int16, src []byte) (an
 		// Values without a time zone are wall-clock times in the session
 		// time zone, as PostgreSQL converts them to timestamptz.
 		if t, ok := v.(time.Time); ok {
-			v = wallClockIn(t, s.params.loc)
+			local := wallClockIn(t, s.params.loc)
+			// A civil date can be skipped entirely by a zone transition.
+			if oid != oidDate || local.Format(time.DateOnly) == t.Format(time.DateOnly) {
+				v = local
+			}
 		}
 	}
 	return v, nil
@@ -115,14 +125,53 @@ func wallClockIn(t time.Time, loc *time.Location) time.Time {
 // bindArg converts a decoded parameter value to the Machbase type that the
 // statement expects. srcOID is the type the client sent (or the cast hint).
 func (s *session) bindArg(idx int, v any, srcOID uint32, target Param) (BindArg, *pgError) {
-	if v == nil {
-		return BindArg{Type: target.Type}, nil
-	}
 	mismatch := func() (BindArg, *pgError) {
 		return BindArg{}, newError(codeDatatypeMismatch,
 			"parameter $%d of type %s cannot be bound to %s", idx+1, pgValueTypeName(v), target.Type.String())
 	}
+	// Civil parameters are independent of the session zone. Retain the
+	// client's type when the engine did not resolve the placeholder.
+	if _, civil := s.catalogCapabilities(); civil && target.Type == api.SqlTypeString {
+		switch srcOID {
+		case oidBool:
+			target.Type = api.SqlTypeBoolean
+		case oidDate:
+			target.Type = api.SqlTypeDate
+		case oidTime:
+			target.Type = api.SqlTypeTime
+		}
+	}
+	if v == nil {
+		return BindArg{Type: target.Type}, nil
+	}
 	switch target.Type {
+	case api.SqlTypeBoolean:
+		switch b := v.(type) {
+		case bool:
+			return BindArg{Type: target.Type, Value: b}, nil
+		case string:
+			return BindArg{Type: api.SqlTypeString, Value: b}, nil
+		}
+		return mismatch()
+	case api.SqlTypeDate:
+		switch d := v.(type) {
+		case time.Time:
+			return BindArg{Type: target.Type, Value: d.Format(time.DateOnly)}, nil
+		case string:
+			return BindArg{Type: target.Type, Value: d}, nil
+		}
+		return mismatch()
+	case api.SqlTypeTime:
+		switch tm := v.(type) {
+		case pgtype.Time:
+			if tm.Microseconds < 0 || tm.Microseconds >= 86400000000 {
+				return mismatch()
+			}
+			return BindArg{Type: target.Type, Value: time.UnixMicro(tm.Microseconds).UTC().Format("15:04:05.000000")}, nil
+		case string:
+			return BindArg{Type: target.Type, Value: tm}, nil
+		}
+		return mismatch()
 	case api.SqlTypeInt16, api.SqlTypeInt32, api.SqlTypeInt64,
 		api.SqlTypeUInt16, api.SqlTypeUInt32, api.SqlTypeUInt64:
 		switch val := v.(type) {
@@ -182,6 +231,9 @@ func (s *session) bindArg(idx int, v any, srcOID uint32, target Param) (BindArg,
 	case api.SqlTypeDatetime:
 		switch val := v.(type) {
 		case time.Time:
+			if srcOID == oidDate && val.Location() != s.params.loc {
+				val = wallClockIn(val, s.params.loc)
+			}
 			return BindArg{Type: target.Type, Value: val}, nil
 		case int64:
 			return BindArg{Type: target.Type, Value: val}, nil
@@ -559,6 +611,23 @@ func (be *binaryEncoder) encode(v any, oid uint32) ([]byte, error) {
 			return b, nil
 		case string:
 			return []byte(b), nil
+		}
+	case oidDate:
+		if s, ok := v.(string); ok {
+			d, err := time.Parse(time.DateOnly, s)
+			if err != nil {
+				return nil, err
+			}
+			return be.m.Encode(oid, pgtype.BinaryFormatCode, d, nil)
+		}
+	case oidTime:
+		if s, ok := v.(string); ok {
+			tm, err := time.Parse(time.TimeOnly, s)
+			if err != nil {
+				return nil, err
+			}
+			us := int64(tm.Hour()*3600+tm.Minute()*60+tm.Second())*1000000 + int64(tm.Nanosecond()/1000)
+			return binary.BigEndian.AppendUint64(nil, uint64(us)), nil
 		}
 	case oidTimestamptz:
 		switch t := v.(type) {

@@ -459,6 +459,10 @@ func (s *session) infoSchemaRows(view string, keep func(metaRow) bool) ([]metaRo
 					r["numeric_precision"] = (pt.TypeMod - 4) >> 16
 					r["numeric_scale"] = (pt.TypeMod - 4) & 0xffff
 				}
+			case oidTime:
+				r["datetime_precision"] = pt.TypeMod
+			case oidDate:
+				r["datetime_precision"] = int32(0)
 			case oidTimestamptz:
 				r["datetime_precision"] = int32(6)
 			}
@@ -488,6 +492,12 @@ func infoSchemaTypeNames(oid uint32) (string, string) {
 		return "character varying", "varchar"
 	case oidText:
 		return "text", "text"
+	case oidBool:
+		return "boolean", "bool"
+	case oidDate:
+		return "date", "date"
+	case oidTime:
+		return "time without time zone", "time"
 	case oidTimestamptz:
 		return "timestamp with time zone", "timestamptz"
 	case oidInet:
