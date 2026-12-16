@@ -52,7 +52,10 @@ type fakeDB struct {
 	binds    [][]BindArg
 	alive    bool
 	closed   bool
-	sid      uint64
+	// noCancel makes the connection behave like an engine without native
+	// cancellation; cancel, when set, runs on Cancel.
+	noCancel bool
+	cancel   func() error
 	exec     func(sql string) (Result, error)
 	// paramTypes overrides the parameter types reported by Prepare.
 	paramTypes map[string][]Param
@@ -141,7 +144,13 @@ func (d *fakeDB) Prepare(ctx context.Context, sql string) (Prepared, error) {
 	return &fakePrepared{db: d, sql: sql, cols: res.Columns(), params: params, sel: res.IsSelect()}, nil
 }
 
-func (d *fakeDB) SessionID() uint64 { return d.sid }
+func (d *fakeDB) SupportsCancel() bool { return !d.noCancel }
+func (d *fakeDB) Cancel(context.Context) error {
+	if d.cancel != nil {
+		return d.cancel()
+	}
+	return nil
+}
 
 func (d *fakeDB) bindHistory() [][]BindArg {
 	d.mu.Lock()
@@ -244,7 +253,7 @@ func defaultExec(sql string) (Result, error) {
 	case "create tag table t (name varchar(40) primary key, time datetime basetime, value double summarized)":
 		return &fakeResult{kind: "other"}, nil
 	}
-	return nil, &DBError{Code: 2024, Message: "Syntax error: near token (" + sql + ")."}
+	return nil, &DBError{Code: 99999, Message: "Syntax error: near token (" + sql + ")."}
 }
 
 type testServer struct {
@@ -576,7 +585,7 @@ func TestEngineError(t *testing.T) {
 	require.ErrorAs(t, err, &pe)
 	require.Equal(t, codeInternalError, pe.Code)
 	require.Contains(t, pe.Message, "Syntax error")
-	require.Equal(t, "Machbase error code 2024", pe.Detail)
+	require.Equal(t, "Machbase error code 99999", pe.Detail)
 	_, err = execSimple(conn, "select * from nothing")
 	require.Equal(t, codeUndefinedTable, pgErrCode(err))
 	// session is still usable

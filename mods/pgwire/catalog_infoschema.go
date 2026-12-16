@@ -23,7 +23,7 @@ var infoSchemaColumns = map[string][]string{
 	"columns": {"table_catalog", "table_schema", "table_name", "column_name", "ordinal_position",
 		"column_default", "is_nullable", "data_type", "character_maximum_length", "character_octet_length",
 		"numeric_precision", "numeric_precision_radix", "numeric_scale", "datetime_precision",
-		"udt_catalog", "udt_schema", "udt_name", "is_identity", "is_generated", "is_updatable"},
+		"udt_catalog", "udt_schema", "udt_name", "is_identity", "identity_generation", "is_generated", "is_updatable"},
 	"schemata": {"catalog_name", "schema_name", "schema_owner", "default_character_set_catalog",
 		"default_character_set_schema", "default_character_set_name", "sql_path"},
 }
@@ -431,6 +431,10 @@ func (s *session) infoSchemaRows(view string, keep func(metaRow) bool) ([]metaRo
 			r["udt_catalog"] = s.database
 			r["udt_schema"] = "pg_catalog"
 			r["is_identity"] = "NO"
+			if c.attrs.AutoIncrement {
+				r["is_identity"] = "YES"
+				r["identity_generation"] = "BY DEFAULT"
+			}
 			r["is_generated"] = "NEVER"
 			r["is_updatable"] = "YES"
 			switch pt.OID {
@@ -455,6 +459,10 @@ func (s *session) infoSchemaRows(view string, keep func(metaRow) bool) ([]metaRo
 					r["numeric_precision"] = (pt.TypeMod - 4) >> 16
 					r["numeric_scale"] = (pt.TypeMod - 4) & 0xffff
 				}
+			case oidTime, oidTimestamp:
+				r["datetime_precision"] = pt.TypeMod
+			case oidDate:
+				r["datetime_precision"] = int32(0)
 			case oidTimestamptz:
 				r["datetime_precision"] = int32(6)
 			}
@@ -484,6 +492,14 @@ func infoSchemaTypeNames(oid uint32) (string, string) {
 		return "character varying", "varchar"
 	case oidText:
 		return "text", "text"
+	case oidBool:
+		return "boolean", "bool"
+	case oidDate:
+		return "date", "date"
+	case oidTimestamp:
+		return "timestamp without time zone", "timestamp"
+	case oidTime:
+		return "time without time zone", "time"
 	case oidTimestamptz:
 		return "timestamp with time zone", "timestamptz"
 	case oidInet:

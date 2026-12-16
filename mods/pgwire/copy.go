@@ -2,11 +2,11 @@ package pgwire
 
 // COPY FROM STDIN and COPY TO STDOUT.
 //
-// COPY FROM STDIN writes rows with the Machbase append protocol on a
-// separate connection of the session user, because Machbase closes the
-// connection when the server rejects appended data. The rows are not part of
-// the session transaction. COPY TO STDOUT runs a SELECT on the session
-// connection and streams the rows in CopyData messages.
+// COPY FROM STDIN writes rows with the Machbase append protocol on the
+// session connection, which stays usable after the server rejects appended
+// data. The rows are not part of the session transaction.
+// COPY TO STDOUT runs a SELECT on the session connection and streams the rows
+// in CopyData messages.
 
 import (
 	"bytes"
@@ -452,16 +452,11 @@ func (s *session) copyFrom(cs *copyStmt) (string, *pgError) {
 			names[i] = strings.ToUpper(c.Name)
 		}
 	}
-	db, err := s.srv.cfg.Connector(ctx, s.dbUser, s.password)
+	app, err := s.db.Append(ctx, cs.appendTable, names)
 	if err != nil {
 		return "", toPgError(err)
 	}
-	defer db.Close()
-	app, err := db.Append(ctx, cs.appendTable, names)
-	if err != nil {
-		return "", toPgError(err)
-	}
-	in := newCopyIn(s, cs, cols, app, db)
+	in := newCopyIn(s, cs, cols, app, s.db)
 	defer in.close()
 
 	formats := make([]uint16, len(cols))
@@ -482,7 +477,7 @@ func (s *session) copyFrom(cs *copyStmt) (string, *pgError) {
 		if s.armReadDeadline() {
 			return "", newFatal(codeAdminShutdown, "terminating connection due to administrator command")
 		}
-		msg, err := s.be.Receive()
+		msg, err := s.receiveFrontend()
 		if err != nil {
 			var tooLong *pgproto3.ExceededMaxBodyLenErr
 			if errors.As(err, &tooLong) {
@@ -1062,7 +1057,7 @@ func (s *session) copyTo(cs *copyStmt) (string, *pgError) {
 		oids[i] = pgTypeOf(c).OID
 	}
 	s.be.Send(&pgproto3.CopyOutResponse{OverallFormat: byte(cs.format.code()), ColumnFormatCodes: formats})
-	out := &copyOut{s: s, cs: cs, text: textEncoder{loc: s.params.loc}, bin: binaryEncoder{m: s.typeMap}}
+	out := &copyOut{s: s, cs: cs, oids: oids, text: textEncoder{loc: s.params.loc}, bin: binaryEncoder{m: s.typeMap}}
 	switch {
 	case cs.format == copyBinary:
 		hdr := append([]byte(nil), binaryCopySignature...)
@@ -1114,6 +1109,7 @@ func (s *session) copyTo(cs *copyStmt) (string, *pgError) {
 }
 
 type copyOut struct {
+	oids    []uint32
 	s       *session
 	cs      *copyStmt
 	text    textEncoder
@@ -1136,7 +1132,11 @@ func (o *copyOut) send(data []byte) *pgError {
 func (o *copyOut) encodeTextRow(buf []byte, row []any) ([]byte, error) {
 	vals := make([]any, len(row))
 	for i, v := range row {
-		b, err := o.text.encode(v)
+		var oid uint32
+		if i < len(o.oids) {
+			oid = o.oids[i]
+		}
+		b, err := o.text.encodeColumn(v, oid)
 		if err != nil {
 			return nil, err
 		}

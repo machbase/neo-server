@@ -11,8 +11,7 @@ import (
 // catalogQuery is a PostgreSQL catalog query that a driver or toolkit sends
 // on its own (§7.5.2). The listener answers it without Machbase SQL
 // compatibility of pg_catalog: the exact query shapes below are answered
-// with Machbase metadata, and any other SELECT that reads a PostgreSQL system
-// catalog gets an empty result (see systemCatalogQuery).
+// with Machbase metadata, and unrecognized shapes must not fabricate user data.
 type catalogQuery struct {
 	cols []Column
 	run  func(s *session, params []any) (Result, *pgError)
@@ -209,13 +208,6 @@ var pgSystemRelations = map[string]bool{
 	"pg_user": true, "pg_views": true,
 }
 
-// systemCatalogQuery answers, with an empty result, a SELECT that reads a
-// PostgreSQL system catalog (pg_catalog.*, information_schema.* or one of
-// pgSystemRelations right after FROM / JOIN, also in subqueries) and is not
-// recognized by matchCatalog.
-// GUI tools send many such queries for types, extensions, roles, etc. and
-// tolerate empty answers, while Machbase would fail with a syntax error.
-// All columns are text and named after the select list.
 // unwrapParens returns the tokens inside the parentheses that enclose the
 // whole statement.
 func unwrapParens(toks []token) ([]token, bool) {
@@ -243,6 +235,14 @@ func unwrapParens(toks []token) ([]token, bool) {
 func systemCatalogQuery(toks []token) *catalogQuery {
 	if !readsSystemCatalog(toks) {
 		return nil
+	}
+	if cq := catalogCount(toks); cq != nil {
+		return cq
+	}
+	if !emptyProbe(toks) {
+		return &catalogQuery{cols: emptyCatalog(selectListNames(toks)...).cols, fallback: true, run: func(*session, []any) (Result, *pgError) {
+			return nil, newError(codeFeatureNotSupported, "unsupported system catalog query")
+		}}
 	}
 	if cq := aggregateCatalog(toks); cq != nil {
 		return cq
@@ -483,11 +483,12 @@ func columnItemName(item []token) string {
 
 // tableInfo is a user table visible through the catalog intercepts.
 type tableInfo struct {
-	name   string
-	id     int64
-	typ    int64  // M$SYS_TABLES.TYPE
-	uid    int64  // owner USER_ID
-	schema string // lower-case owner name
+	databaseID int64 // 0 for engines without database-scoped metadata
+	name       string
+	id         int64
+	typ        int64  // M$SYS_TABLES.TYPE
+	uid        int64  // owner USER_ID
+	schema     string // lower-case owner name
 }
 
 // queryRows runs an internal catalog query and returns all rows.
@@ -768,6 +769,12 @@ func formatPgType(t pgType) string {
 			return "character varying(" + strconv.Itoa(int(t.TypeMod-4)) + ")"
 		}
 		return "character varying"
+	case oidTimestamp:
+		return "timestamp without time zone"
+	case oidTime:
+		return "time without time zone"
+	case oidDate:
+		return "date"
 	case oidTimestamptz:
 		return "timestamp with time zone"
 	case oidInet:
@@ -797,4 +804,115 @@ func formatPgType(t pgType) string {
 	default:
 		return "text"
 	}
+}
+
+// Count rows through the same visibility and predicate checks as the
+// corresponding SELECT. A LIMIT on the aggregate is not a limit on its input.
+func catalogCount(toks []token) *catalogQuery {
+	if len(toks) < 7 || !isWordTok(toks[0], "select") || !isWordTok(toks[1], "count") ||
+		!isPunctTok(toks[2], "(") || !isPunctTok(toks[3], "*") || !isPunctTok(toks[4], ")") {
+		return nil
+	}
+	from := topLevelWord(toks, 5, "from")
+	if from < 5 || from > 7 || from == 7 && !isWordTok(toks[5], "as") || from > 5 && !isNameTok(toks[from-1]) {
+		return nil
+	}
+	for _, word := range []string{"group", "having", "limit", "offset", "order", "union"} {
+		if topLevelWord(toks, from+1, word) >= 0 {
+			return nil
+		}
+	}
+	input := append([]token{toks[0], toks[3]}, toks[from:]...)
+	base := matchInfoSchema(input)
+	if base == nil {
+		base = matchVirtualCatalog(input)
+	}
+	if base == nil {
+		return nil
+	}
+	name := "count"
+	if from > 5 {
+		name = toks[from-1].Value
+	}
+	cols := []Column{{Name: name, OID: oidInt8}}
+	return &catalogQuery{cols: cols, run: func(s *session, params []any) (Result, *pgError) {
+		res, e := base.run(s, params)
+		if e != nil {
+			return nil, e
+		}
+		defer res.Close()
+		var n int64
+		for {
+			row, err := res.Next(context.Background())
+			if err != nil {
+				return nil, s.engineError(err)
+			}
+			if row == nil {
+				break
+			}
+			n++
+		}
+		return newStaticResult(cols, []any{n}), nil
+	}}
+}
+
+// Only known introspection probes may use placeholder rows. Check every
+// relation, including comma joins and nested SELECTs, before using a stub.
+func emptyProbe(toks []token) bool {
+	if len(toks) < 4 || !isWordTok(toks[0], "select") {
+		return false
+	}
+	var first string
+	from := map[int]bool{}
+	depth := 0
+	for i, t := range toks {
+		if isPunctTok(t, "(") {
+			depth++
+			continue
+		}
+		if isPunctTok(t, ")") {
+			delete(from, depth)
+			depth--
+			continue
+		}
+		if isWordTok(t, "where") || isWordTok(t, "order") || isWordTok(t, "group") || isWordTok(t, "limit") {
+			delete(from, depth)
+		}
+		if isWordTok(t, "union") || isWordTok(t, "intersect") || isWordTok(t, "except") {
+			return false
+		}
+		if !isWordTok(t, "from") && !isWordTok(t, "join") && !(from[depth] && isPunctTok(t, ",")) {
+			continue
+		}
+		from[depth] = true
+		j := i + 1
+		if j+1 < len(toks) && isPunctTok(toks[j+1], ".") {
+			if !isWordTok(toks[j], "pg_catalog") {
+				return false
+			}
+			j += 2
+		}
+		if j >= len(toks) || !isNameTok(toks[j]) {
+			return false
+		}
+		rel := toks[j].Value
+		if !pgSystemRelations[rel] && rel != "pg_get_keywords" {
+			return false
+		}
+		if first == "" {
+			if depth != 0 {
+				return false
+			}
+			first = rel
+		}
+	}
+	switch first {
+	case "pg_extension", "pg_available_extensions", "pg_get_keywords", "pg_enum", "pg_inherits", "pg_collation", "pg_tablespace", "pg_roles", "pg_stat_activity", "pg_stat_user_tables", "pg_locks", "pg_trigger", "pg_policy", "pg_matviews", "pg_foreign_table", "pg_publication", "pg_language":
+		return true
+	case "pg_class":
+		return strings.HasPrefix(joinTokens(toks), "select c . oid , pg_catalog . pg_total_relation_size ( c . oid )")
+	case "pg_type":
+		return strings.HasPrefix(joinTokens(toks), "select n . nspname as schema , t . typname as typename , t . oid :: integer as typeid ")
+	}
+	return false
 }

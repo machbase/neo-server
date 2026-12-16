@@ -334,7 +334,7 @@ func TestBeekeeperGenericCatalog(t *testing.T) {
 func TestPgCancelBackend(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var canceled atomic.Value
+	var canceled atomic.Int32
 	ts := startTestServer(t, func(c *Config) {
 		orig := c.Connector
 		c.Connector = func(ctx context.Context, user, password string) (DBConn, error) {
@@ -343,17 +343,16 @@ func TestPgCancelBackend(t *testing.T) {
 				return nil, err
 			}
 			f := db.(*fakeDB)
-			f.sid = 42
+			f.cancel = func() error {
+				canceled.Add(1)
+				close(release)
+				return nil
+			}
 			f.exec = func(sql string) (Result, error) {
-				switch {
-				case sql == "select slow":
+				if sql == "select slow" {
 					close(entered)
 					<-release
 					return nil, &DBError{Code: machbaseQueryCanceledCode, Message: "Query is canceled."}
-				case strings.HasPrefix(sql, "ALTER SYSTEM CANCEL SESSION"):
-					canceled.Store(sql)
-					close(release)
-					return &fakeResult{kind: "other"}, nil
 				}
 				return defaultExec(sql)
 			}
@@ -389,7 +388,7 @@ func TestPgCancelBackend(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("query was not canceled")
 	}
-	require.Equal(t, "ALTER SYSTEM CANCEL SESSION 42", canceled.Load())
+	require.EqualValues(t, 1, canceled.Load())
 
 	// The statement is described without running the cancel.
 	rs := other.ExecParams(testCtx(t), "SELECT pg_cancel_backend(1)", nil, nil, nil, nil).Read()

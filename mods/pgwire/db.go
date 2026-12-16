@@ -39,7 +39,7 @@ type Result interface {
 }
 
 // Param describes a statement parameter reported by Machbase Prepare.
-// Parameters without column context are reported as STRING.
+// Native 4.0.5 reports unresolved parameters as UNKNOWN.
 type Param struct {
 	Type      api.SqlType
 	Precision int
@@ -65,13 +65,16 @@ type Prepared interface {
 	Close() error
 }
 
+// QueryCanceler is optional for third-party connectors and older engines.
+type QueryCanceler interface {
+	SupportsCancel() bool
+	Cancel(context.Context) error
+}
+
 // DBConn is a dedicated Machbase connection bound to one PG session.
 type DBConn interface {
 	Exec(ctx context.Context, sql string) (Result, error)
 	Prepare(ctx context.Context, sql string) (Prepared, error)
-	// SessionID returns the Machbase session id used by
-	// ALTER SYSTEM CANCEL SESSION, or 0 if it is unknown.
-	SessionID() uint64
 	// Alive reports whether the connection can still be used.
 	Alive() bool
 	// Append opens an appender that writes rows to the named columns of
@@ -214,8 +217,51 @@ func (c *machnetConn) Prepare(ctx context.Context, sql string) (Prepared, error)
 	return &machnetPrepared{conn: c, sql: sql, primary: stmt, cols: cols, params: params, typ: typ}, nil
 }
 
-func (c *machnetConn) SessionID() uint64 {
-	return c.conn.SessionID()
+// Support is negotiated by the connected engine, including after failover.
+func (c *machnetConn) SupportsCancel() bool {
+	return c.conn.SupportsCancel()
+}
+
+func (c *machnetConn) Cancel(ctx context.Context) error {
+	return c.conn.Cancel(ctx)
+}
+
+func (c *machnetConn) abort() {
+	_ = c.conn.Abort()
+}
+
+// Keep catalog capabilities optional for third-party DBConn implementations.
+func (c *machnetConn) catalogCapabilities() (bool, bool) {
+	return c.conn.SupportsDatabaseMetadata(), c.conn.SupportsCatalogAttributes()
+}
+
+func (s *session) catalogCapabilities() (bool, bool) {
+	if db, ok := s.db.(interface{ catalogCapabilities() (bool, bool) }); ok {
+		return db.catalogCapabilities()
+	}
+	return false, false
+}
+
+// Session SQL and diagnostics are available on native 4.0.5 connections.
+func (s *session) nativeSession() bool {
+	c, ok := s.db.(*machnetConn)
+	return ok && c.conn.SupportsCatalogAttributes()
+}
+
+// Keep the engine's calendar calculations in the same zone as the wire.
+func (c *machnetConn) setEngineZone(ctx context.Context, zone string) error {
+	if !c.conn.SupportsCatalogAttributes() {
+		return nil
+	}
+	// Only validated zone names reach this method.
+	if strings.ContainsAny(zone, "'\\") {
+		return errors.New("invalid time zone name")
+	}
+	r, err := c.Exec(ctx, "ALTER SESSION SET TIMEZONE = '"+zone+"'")
+	if err != nil {
+		return err
+	}
+	return r.Close()
 }
 
 func (c *machnetConn) Alive() bool {

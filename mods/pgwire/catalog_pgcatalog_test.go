@@ -167,7 +167,7 @@ WHERE NOT a.attisdropped AND c.relkind not in ('i','I','c') AND `
 		require.Equal(t, []any{int32(44), int32(-1), int32(-1)}, vcatColumn(t, names, rows, "atttypmod"))
 		require.Equal(t, []any{int16(-1), int16(8), int16(8)}, vcatColumn(t, names, rows, "attlen"))
 		require.Equal(t, []any{int16(1), int16(2), int16(3)}, vcatColumn(t, names, rows, "attnum"))
-		require.Equal(t, []any{true, false, false}, vcatColumn(t, names, rows, "attnotnull"))
+		require.Equal(t, []any{true, true, true}, vcatColumn(t, names, rows, "attnotnull"))
 		require.Equal(t, []any{uint32(100), uint32(0), uint32(0)}, vcatColumn(t, names, rows, "attcollation"))
 		require.Equal(t, []any{"i", "d", "d"}, vcatColumn(t, names, rows, "attalign"))
 		require.Equal(t, []any{nil, nil, nil}, vcatColumn(t, names, rows, "def_value"))

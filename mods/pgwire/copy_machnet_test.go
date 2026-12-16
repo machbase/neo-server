@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// COPY FROM appends on the session connection, which must survive
+// server-side rejections.
 func TestMachnetCopy(t *testing.T) {
 	ts := startMachServer(t)
 	ctx := context.Background()
@@ -111,8 +113,8 @@ func TestMachnetCopy(t *testing.T) {
 		require.ErrorAs(t, err, &pgErr)
 		require.Equal(t, "22P02", pgErr.Code)
 
-		// The server rejects a tag row without a name, which closes the
-		// append connection but not the session.
+		// The server rejects a tag row without a name; the session
+		// connection stays usable.
 		_, err = pc.CopyFrom(ctx, strings.NewReader("\\N\t2024-01-01 00:00:00\t1\n"), "COPY copy_tag FROM STDIN")
 		require.Error(t, err)
 

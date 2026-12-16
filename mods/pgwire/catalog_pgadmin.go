@@ -263,7 +263,7 @@ func pgAdminColumns(toks []token, q string) *catalogQuery {
 			rows = append(rows, metaRow{
 				"name": pgColumnName(c.name), "oid": int16(c.pos), "attnum": int16(c.pos), "atttypid": typ.OID,
 				"attlen": typeLen(typ), "attndims": int32(0), "atttypmod": typ.TypeMod, "attnotnull": c.notNull(),
-				"not_null": c.notNull(), "attstattarget": int16(-1), "attstorage": "p", "attidentity": "",
+				"not_null": c.notNull(), "attstattarget": int16(-1), "attstorage": "p", "attidentity": c.identity(),
 				"datatype": base, "typname": base, "displaytypname": display, "cltype": display,
 				"elemoid": typ.OID, "typnspname": schemaPgCatalog, "defaultstorage": "p", "description": c.remark(),
 				"indkey": int2vector(pk), "isdup": false, "collspcname": "", "is_fk": false, "is_sys_column": false,
@@ -301,7 +301,14 @@ func pgAdminIndexes(toks []token, q string) *catalogQuery {
 			return nil, perr
 		}
 		var idx []indexInfo
-		for _, ix := range s.loadIndexes([]tableInfo{*t}) {
+		indexes, e := s.loadIndexes(snap.tables)
+		if e != nil {
+			return nil, e
+		}
+		for _, ix := range indexes {
+			if ix.tableID != t.id {
+				continue
+			}
 			if (kind == "*" || ix.kind == kind) && (!byOid || int64(ix.oid()) == idxOid) {
 				idx = append(idx, ix)
 			}

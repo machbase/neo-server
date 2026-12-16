@@ -694,7 +694,7 @@ func TestSystemCatalogAggregate(t *testing.T) {
 func TestCancelRequest(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var canceled atomic.Value
+	var canceled atomic.Int32
 	ts := startTestServer(t, func(c *Config) {
 		orig := c.Connector
 		c.Connector = func(ctx context.Context, user, password string) (DBConn, error) {
@@ -703,17 +703,16 @@ func TestCancelRequest(t *testing.T) {
 				return nil, err
 			}
 			f := db.(*fakeDB)
-			f.sid = 42
+			f.cancel = func() error {
+				canceled.Add(1)
+				close(release)
+				return nil
+			}
 			f.exec = func(sql string) (Result, error) {
-				switch {
-				case sql == "select slow":
+				if sql == "select slow" {
 					close(entered)
 					<-release
 					return nil, &DBError{Code: machbaseQueryCanceledCode, Message: "Query is canceled."}
-				case strings.HasPrefix(sql, "ALTER SYSTEM CANCEL SESSION"):
-					canceled.Store(sql)
-					close(release)
-					return &fakeResult{kind: "other"}, nil
 				}
 				return defaultExec(sql)
 			}
@@ -734,7 +733,7 @@ func TestCancelRequest(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("query was not canceled")
 	}
-	require.Equal(t, "ALTER SYSTEM CANCEL SESSION 42", canceled.Load())
+	require.EqualValues(t, 1, canceled.Load())
 	_, err := execSimple(conn, "select * from t")
 	require.NoError(t, err)
 }
@@ -750,20 +749,19 @@ func TestStatementTimeout(t *testing.T) {
 				return nil, err
 			}
 			f := db.(*fakeDB)
-			f.sid = 7
+			f.cancel = func() error {
+				canceled.Add(1)
+				release <- struct{}{}
+				return nil
+			}
 			f.exec = func(sql string) (Result, error) {
-				switch {
-				case sql == "select slow":
+				if sql == "select slow" {
 					select {
 					case <-release:
 						return nil, &DBError{Code: machbaseQueryCanceledCode, Message: "Query is canceled."}
 					case <-time.After(5 * time.Second):
 						return &fakeResult{kind: "other"}, nil
 					}
-				case strings.HasPrefix(sql, "ALTER SYSTEM CANCEL SESSION"):
-					canceled.Add(1)
-					release <- struct{}{}
-					return &fakeResult{kind: "other"}, nil
 				}
 				return defaultExec(sql)
 			}
@@ -1208,7 +1206,10 @@ func TestDecodeParamTypes(t *testing.T) {
 	require.Equal(t, codeInvalidTextRepresentation, perr.Code)
 	v, perr = s.decodeParam(0, oidTimestamp, 0, []byte("2024-01-02 03:04:05"))
 	require.Nil(t, perr)
-	require.True(t, time.Date(2024, 1, 2, 3, 4, 5, 0, seoul).Equal(v.(time.Time)))
+	require.Equal(t, "2024-01-02 03:04:05", v.(time.Time).Format(time.DateTime))
+	arg, perr := s.bindArg(0, v, oidTimestamp, Param{Type: api.SqlTypeDatetime})
+	require.Nil(t, perr)
+	require.True(t, time.Date(2024, 1, 2, 3, 4, 5, 0, seoul).Equal(arg.Value.(time.Time)))
 	v, perr = s.decodeParam(0, oidDate, 0, []byte("2024-01-02"))
 	require.Nil(t, perr)
 	require.True(t, time.Date(2024, 1, 2, 0, 0, 0, 0, seoul).Equal(v.(time.Time)))
@@ -1287,7 +1288,7 @@ func TestDDLInTransaction(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "CREATE TABLE", res[0].CommandTag.String())
 	require.Equal(t, []string{"ROLLBACK", "drop table x", "BEGIN",
-		"ROLLBACK", "create table x (id LONG, v DOUBLE, ts DATETIME)", "BEGIN"}, db.history()[n:])
+		"ROLLBACK", "create table x (id LONG, v DOUBLE, ts timestamp without time zone)", "BEGIN"}, db.history()[n:])
 	require.Len(t, notices, 2)
 	require.Contains(t, notices[0], "not transactional")
 
@@ -1435,5 +1436,33 @@ func TestResultEncodingFailure(t *testing.T) {
 		require.ErrorContains(t, r.Err, "cannot encode")
 		_, err := execSimple(conn, "select * from t")
 		require.NoError(t, err)
+	}
+}
+
+func TestLocalTimestampWire(t *testing.T) {
+	s := &session{params: defaultSessionParams(), typeMap: pgtype.NewMap()}
+	loc, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	s.params.loc = loc
+	typ := pgTypeOf(Column{Type: api.SqlTypeLocalTimestamp, Scale: 9})
+	require.Equal(t, oidTimestamp, typ.OID)
+	require.Equal(t, int32(6), typ.TypeMod)
+	require.Equal(t, oidTimestamp, paramOIDOf(Param{Type: api.SqlTypeLocalTimestamp}))
+	require.Equal(t, oidTimestamptz, pgTypeOf(Column{Type: api.SqlTypeDatetime}).OID)
+	te := textEncoder{loc: loc}
+	be := binaryEncoder{m: s.typeMap}
+	for _, value := range []string{"0001-01-01 00:00:00.000000001", "1999-12-31 23:59:59.999999999", "2024-03-10 02:30:00.123456789", "9999-12-31 23:59:59.999999999"} {
+		text, err := te.encodeColumn(value, oidTimestamp)
+		require.NoError(t, err)
+		require.Equal(t, value[:26], string(text))
+		bin, err := be.encode(value, oidTimestamp)
+		require.NoError(t, err)
+		for format, data := range [][]byte{text, bin} {
+			decoded, perr := s.decodeParam(0, oidTimestamp, int16(format), data)
+			require.Nil(t, perr)
+			arg, perr := s.bindArg(0, decoded, oidTimestamp, Param{Type: api.SqlTypeLocalTimestamp})
+			require.Nil(t, perr)
+			require.Equal(t, value[:26], arg.Value)
+		}
 	}
 }
