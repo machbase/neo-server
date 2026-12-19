@@ -237,6 +237,7 @@ func (req *QueryRequest) Execute(ctx context.Context, w io.Writer, hook *QueryHo
 	ctx = context.WithValue(ctx, client.MetaKey, &meta)
 
 	params, _ := req.Params.([]any)
+	params = util.NormalizeSQLPageBinds(req.SqlText, params)
 	if !stmtType.IsFetch() {
 		result, err := conn.ExecContext(ctx, req.SqlText, params...)
 		if err != nil {

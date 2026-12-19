@@ -240,7 +240,7 @@ func (s *Store) Save(user, id string, cmd Command, now time.Time) (View, error) 
 			return View{}, ErrInvalid
 		}
 		switch cmd.Kind {
-		case "sql", "tql", "wrk", "dsh", "taz", "md", "txt", "json", "csv":
+		case "sql", "tql", "wrk", "dsh", "taz", "md", "txt", "json", "csv", "analysis":
 		default:
 			return View{}, ErrInvalid
 		}
@@ -266,6 +266,13 @@ func (s *Store) Save(user, id string, cmd Command, now time.Time) (View, error) 
 	case "save":
 		if len(cmd.Content) > maxContent {
 			return View{}, fmt.Errorf("%w: 512 KiB maximum", ErrInvalid)
+		}
+		if d.Kind == "analysis" {
+			clean, err := normalizeAnalysis(cmd.Content)
+			if err != nil {
+				return View{}, err
+			}
+			cmd.Content = clean
 		}
 	case "share":
 		if len(cmd.Grants) > 100 {

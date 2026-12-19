@@ -75,6 +75,7 @@ type httpd struct {
 	listeners   []net.Listener
 	connections *httpConnections
 	jwtCache    JwtCache
+	history     editorHistory
 
 	authServer        *Server
 	serviceController *service.Controller
@@ -420,6 +421,7 @@ func (svr *httpd) Stop() {
 	case <-ctx.Done():
 		svr.log.Warnf("HTTP handlers did not finish: %s", ctx.Err())
 	}
+	svr.history.close()
 	svr.httpServer = nil
 	svr.listeners = nil
 	svr.connections = nil
@@ -529,7 +531,7 @@ func (svr *httpd) Router() *gin.Engine {
 	webGroup.GET("/api/tql/*path", svr.handleTqlFile)
 	webGroup.POST("/api/tql/*path", svr.handleTqlFile)
 	webGroup.GET("/api/tql", svr.handleTqlQuery)
-	webGroup.POST("/api/tql", svr.handleTqlQuery)
+	webGroup.POST("/api/tql", svr.observeEditor, svr.handleTqlQuery)
 	webGroup.Any("/machbase", func(c *gin.Context) {
 		svr.log.Debugf("/web/api/machbase is deprecated, use /web/api/query")
 		svr.handleQuery(c)

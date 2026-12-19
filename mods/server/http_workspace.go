@@ -31,6 +31,9 @@ func (svr *httpd) workspaceRoutes(web *gin.RouterGroup) {
 	api.POST("/preview", svr.previewWorkspaceFile)
 	api.POST("/export", svr.exportWorkspaceTable)
 	api.POST("/import", svr.importWorkspaceRows)
+	api.GET("/history", svr.workspaceHistory)
+	api.GET("/history/:id", svr.workspaceHistory)
+	api.DELETE("/history", svr.workspaceHistory)
 	api.GET("/docs", svr.workspaceDocuments)
 	api.POST("/docs", svr.workspaceDocuments)
 	api.GET("/docs/:id", svr.workspaceDocuments)
@@ -244,20 +247,23 @@ func (svr *httpd) importWorkspaceRows(c *gin.Context) {
 	workspaceOK(c, gin.H{"errors": statuses})
 }
 
-func (svr *httpd) workspaceDocuments(c *gin.Context) {
-	claim, _ := svr.getJwtClaim(c)
-	if svr.authServer == nil || svr.authServer.prefDirPath == "" {
-		workspaceError(c, 503, "Workspace storage unavailable.")
-		return
+func (svr *httpd) privateWorkspace() (*workspace.Store, error) {
+	if svr.authServer == nil || svr.authServer.prefDirPath == "" || svr.serverFs == nil {
+		return nil, errors.New("Workspace storage unavailable.")
 	}
-	user := strings.ToUpper(claim.Subject)
-	id := c.Param("id")
 	root := filepath.Join(svr.authServer.prefDirPath, "workspaces")
 	var mounts []string
 	for _, m := range svr.serverFs.MountSpecs() {
 		mounts = append(mounts, m.Dir)
 	}
-	store, err := workspace.Open(root, mounts)
+	return workspace.Open(root, mounts)
+}
+
+func (svr *httpd) workspaceDocuments(c *gin.Context) {
+	claim, _ := svr.getJwtClaim(c)
+	user := strings.ToUpper(claim.Subject)
+	id := c.Param("id")
+	store, err := svr.privateWorkspace()
 	if err != nil {
 		workspaceError(c, 503, err.Error())
 		return

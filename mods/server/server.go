@@ -1178,18 +1178,21 @@ func (s *Server) initServiceController() error {
 	})
 	s.serviceController = ctrl
 	s.registerJsonRpcHandlers()
-	if err := ctrl.Start(func(sc *service.Config, action string, err error) {
-		s.log.Infof("service %s %s, error: %v", sc.Name, action, err)
-	}); err != nil {
+	logService := func(sc *service.Config, action string, err error) {
+		if err != nil {
+			s.log.Errorf("service %s %s failed: %v", sc.Name, action, err)
+			return
+		}
+		s.log.Infof("service %s %s", sc.Name, action)
+	}
+	if err := ctrl.Start(logService); err != nil {
 		s.serviceController = nil
 		return err
 	}
 	s.AddServicePort("servicectl", ctrl.Address())
 
 	util.AddShutdownHook(func() {
-		s.serviceController.Stop(func(sc *service.Config, action string, err error) {
-			s.log.Infof("service %s %s, error: %v", sc.Name, action, err)
-		})
+		s.serviceController.Stop(logService)
 	})
 
 	tql.SetServiceControllerAddress(ctrl.Address())

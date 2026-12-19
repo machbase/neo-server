@@ -822,6 +822,9 @@ func (svr *httpd) handleTqlQuery(ctx *gin.Context) {
 		return
 	}
 	result := task.Execute()
+	if result != nil && result.Err != nil && ctx.GetHeader(editorHeader) != "" {
+		ctx.Set(editorFailure, result.Err)
+	}
 	if result == nil {
 		svr.log.Error("tql execute return nil")
 		rsp.Reason = "task result is empty"

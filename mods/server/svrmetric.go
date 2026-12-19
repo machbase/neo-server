@@ -168,23 +168,19 @@ func ensureStatzTable(ctx context.Context, conn *sql.Conn) error {
 	if statzStoreExists.Load() {
 		return nil
 	}
-	if err := conn.QueryRowContext(ctx, "SELECT 1 FROM _NEO_STATZ LIMIT 1").Scan(new(int)); err != nil {
-		_, err = conn.ExecContext(ctx, `
-			CREATE TABLE IF NOT EXISTS _NEO_STATZ (
-				NAME varchar(100) NOT NULL,
-				TIME datetime NOT NULL,
-				VALUE double NOT NULL
-			);
-		`)
-		if err != nil {
-			return err
-		}
-		_, err = conn.ExecContext(ctx, `
-			CREATE UNIQUE INDEX IF NOT EXISTS _NEO_STATZ_UK ON _NEO_STATZ(NAME, TIME);
-		`)
-		if err != nil {
-			return err
-		}
+	// A probe of a missing table leaves a PREPARE error in the engine trace.
+	// Both definitions are idempotent, including recovery between the two DDLs.
+	if _, err := conn.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS _NEO_STATZ (
+			NAME varchar(100) NOT NULL,
+			TIME datetime NOT NULL,
+			VALUE double NOT NULL
+		)`); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx,
+		"CREATE UNIQUE INDEX IF NOT EXISTS _NEO_STATZ_UK ON _NEO_STATZ(NAME, TIME)"); err != nil {
+		return err
 	}
 	statzStoreExists.Store(true)
 	return nil

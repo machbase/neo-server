@@ -377,8 +377,14 @@ loop:
 	if len(sqlText) == 0 {
 		return nil, fmt.Errorf("f(SQL) Empty SQL text")
 	}
+	var observed *SQLObservation
+	if report, ok := runtime.Context().Value(sqlObserverKey{}).(func(SQLObservation)); ok && report != nil {
+		observed = &SQLObservation{Started: tick, SQL: sqlText, Database: use, Bridge: bridge_ != ""}
+		defer func() { observed.Duration = time.Since(tick); report(*observed) }()
+	}
 
 	if bridge_ == "" {
+		sqlParams = util.NormalizeSQLPageBinds(sqlText, sqlParams)
 		if c, err := spi.Connect(runtime.Context(), runtime.ConsoleUser()); err != nil {
 			return nil, err
 		} else {
@@ -407,6 +413,9 @@ loop:
 		}
 	}
 
+	if observed != nil {
+		observed.Connected = time.Since(tick)
+	}
 	prompt := "SQL("
 	flags := []string{}
 	if bridge_ != "" {
@@ -437,9 +446,9 @@ loop:
 		sqlText = "SHOW TABLE " + sqlText
 		resultMsg = sqlShow(x, conn, sqlText)
 	case stmtType == spi.SQLStatementTypeExplain:
-		resultMsg = sqlExplain(x, conn, sqlText)
+		resultMsg = sqlExplain(x, conn, sqlText, observed)
 	case stmtType.IsFetch():
-		resultMsg = sqlQuery(x, stmtType, conn, sqlText, sqlParams...)
+		resultMsg = sqlQuery(x, stmtType, conn, sqlText, observed, tick, sqlParams...)
 	default:
 		resultMsg = sqlExec(x, stmtType, conn, sqlText, sqlParams...)
 	}
@@ -471,12 +480,19 @@ func sqlExec(node *Node, stmtType spi.SQLStatementType, conn *sql.Conn, sqlText 
 	return userMsg
 }
 
-func sqlQuery(node *Node, stmtType spi.SQLStatementType, conn *sql.Conn, sqlText string, sqlParams ...any) string {
+func sqlQuery(node *Node, stmtType spi.SQLStatementType, conn *sql.Conn, sqlText string, observed *SQLObservation, tick time.Time, sqlParams ...any) string {
 	runtime := node.ensureRuntime()
 	var userMsg string
 	var meta client.Meta
 	ctx := context.WithValue(runtime.Context(), client.MetaKey, &meta)
 	rows, err := conn.QueryContext(ctx, sqlText, sqlParams...)
+	if observed != nil {
+		if err == nil {
+			observed.Ready = time.Since(tick)
+			observed.Fetched = true
+		}
+		observed.Err = err
+	}
 	if err != nil {
 		userMsg = err.Error()
 		node.emit(ErrorRecord(err))
@@ -496,6 +512,9 @@ func sqlQuery(node *Node, stmtType spi.SQLStatementType, conn *sql.Conn, sqlText
 			nrow := int64(0)
 			for rows.Next() {
 				nrow++
+				if observed != nil && nrow == 1 {
+					observed.FirstRow = time.Since(tick)
+				}
 				if runtime.ShouldStop() {
 					if userMsg = meta.Message(); userMsg == "" {
 						userMsg = spi.MakeUserMessage(stmtType, nrow)
@@ -513,6 +532,12 @@ func sqlQuery(node *Node, stmtType spi.SQLStatementType, conn *sql.Conn, sqlText
 					values[i] = client.Unbox(values[i])
 				}
 				node.emit(NewRecord(nrow, values))
+				if observed != nil {
+					observed.Rows = nrow
+				}
+			}
+			if observed != nil && !runtime.ShouldStop() {
+				observed.Err = rows.Err()
 			}
 			userMsg = meta.Message()
 			if userMsg == "" {
@@ -527,7 +552,7 @@ type Explainer interface {
 	Explain(ctx context.Context, sqlText string, full bool) (string, error)
 }
 
-func sqlExplain(node *Node, conn *sql.Conn, sqlText string) string {
+func sqlExplain(node *Node, conn *sql.Conn, sqlText string, observed *SQLObservation) string {
 	runtime := node.ensureRuntime()
 	explainTokens, explainSqlText, err := splitExplainSQLText(sqlText)
 	if err != nil {
@@ -547,6 +572,9 @@ func sqlExplain(node *Node, conn *sql.Conn, sqlText string) string {
 					client.MakeColumnRownum(),
 					client.MakeColumnString("PLAN"),
 				})
+				if observed != nil {
+					observed.Plan = plan
+				}
 				for n, line := range strings.Split(plan, "\n") {
 					node.emit(NewRecord(n, []any{line}))
 				}
