@@ -524,6 +524,7 @@ func (svr *httpd) Router() *gin.Engine {
 	webGroup.GET("/api/tql-exec", svr.handleTqlQueryExec)
 	webGroup.Any("/services/*path", svr.handleServiceProxy)
 	webGroup.Use(svr.handleJwtToken)
+	svr.workspaceRoutes(webGroup)
 	webGroup.POST("/api/term/:term_id/windowsize", svr.handleTermWindowSize)
 	webGroup.GET("/api/tql/*path", svr.handleTqlFile)
 	webGroup.POST("/api/tql/*path", svr.handleTqlFile)
