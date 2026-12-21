@@ -150,7 +150,7 @@ type DashboardOption struct {
 func DefaultDashboardOption() DashboardOption {
 	return DashboardOption{
 		JsSrc: []string{
-			"https://cdn.jsdelivr.net/npm/echarts@6.0.0/dist/echarts.min.js",
+			"https://cdn.jsdelivr.net/npm/echarts@6.1.0/dist/echarts.min.js",
 		},
 		Theme:         "dark",
 		panelMinWidth: "400px", // match the .container style

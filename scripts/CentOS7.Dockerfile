@@ -17,7 +17,7 @@ RUN yum clean all && \
     yum -y group install "Development Tools" && \
     yum -y install wget tar gzip which && \
     echo "Install Go" && \
-    wget -L https://go.dev/dl/go1.24.5.linux-amd64.tar.gz -O /tmp/go.tar.gz && \
+    wget -L https://go.dev/dl/go1.26.12.linux-amd64.tar.gz -O /tmp/go.tar.gz && \
     tar -C /usr/local -xzf /tmp/go.tar.gz && \
     rm -f /tmp/go.tar.gz && \
     echo 'export PATH=$PATH:/usr/local/go/bin' >> /root/.bashrc

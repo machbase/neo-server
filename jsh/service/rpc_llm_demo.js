@@ -331,7 +331,7 @@
         if (echartsLoading) return echartsLoading;
         echartsLoading = new Promise(function (resolve, reject) {
             var script = document.createElement("script");
-            script.src = "https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js";
+            script.src = "https://cdn.jsdelivr.net/npm/echarts@6.1.0/dist/echarts.min.js";
             script.onload = function () { resolve(global.echarts); };
             script.onerror = function () { reject(new Error("failed to load echarts")); };
             document.head.appendChild(script);
