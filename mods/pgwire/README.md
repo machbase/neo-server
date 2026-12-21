@@ -7,10 +7,10 @@ connection.
 
 > **Principle: the SQL dialect is Machbase SQL.**
 > The goal is to reuse existing PostgreSQL drivers, not to emulate PostgreSQL SQL.
-> Statements are forwarded to Machbase as written. PostgreSQL-only syntax
-> (`RETURNING`, `ON CONFLICT`, `::type` casts in user queries, `SERIAL`, ...) is
-> not translated. Only the small set of driver bootstrap / reflection queries
-> that drivers issue on their own is answered by the listener.
+> Queries use Machbase SQL. The listener handles client startup and
+> metadata, selected CREATE TABLE type names, typed parameters and the
+> single-row RETURNING form described below. General PostgreSQL syntax
+> such as ON CONFLICT, SERIAL and arbitrary ::type casts is unsupported.
 
 Machbase `APPEND` is available through `COPY ... FROM STDIN` (see [COPY](#copy-bulk-load-and-export))
 and through neo-client / native APIs.
@@ -80,7 +80,14 @@ TLS uses the server certificate of machbase-neo. Only protocol 3.0 is supported.
   `"$user"`, the login user name (case-insensitive, quoted or not), or
   `public` (an alias of the login user's schema); additional entries after it
   are accepted and ignored. Other values fail with `0A000`.
-- `statement_timeout` is supported (startup parameter, `SET`, `RESET`,
+- On native 4.0.5 the listener enables standard conforming strings and
+  detailed engine diagnostics before accepting queries. Use `E'...'` for
+  escaped literals. The listener requires standard conforming strings to stay
+  on. `SET TIME ZONE` and `ALTER SESSION SET TIMEZONE='Asia/Seoul'` update
+  the engine and the reported session zone together. Resetting the zone
+  restores UTC. Errors carry the engine SQLSTATE and character position when
+  available. DETAIL preserves the numeric code, column and parameter numbers.
+- When the engine supports native cancellation, `statement_timeout` is supported (startup parameter, `SET`, `RESET`,
   `SHOW`). A bare number is milliseconds; units `us`, `ms`, `s`, `min`, `h`,
   `d` are accepted. A statement (including COPY) running longer is canceled
   with `57014` "canceling statement due to statement timeout"; the session
@@ -115,16 +122,41 @@ TLS uses the server certificate of machbase-neo. Only protocol 3.0 is supported.
 
 `?` inside string literals, quoted identifiers, and comments is left untouched.
 
+For native 4.0.5, bind concrete types for parameters with no SQL context.
+For example, two JDBC setInt calls on `SELECT ? + ?` return an int8 result.
+Use setNull with a specific type for a typed NULL. Unresolved NULL inputs
+can produce `42P18`. Prefer the default extended query mode for typed binds.
+
+For a BOOLEAN column, integer parameters (int2, int4 and int8) can supply
+0 for false or 1 for true on engines supporting integer BOOLEAN input.
+Other integers, floating point and numeric parameters are rejected. BOOLEAN
+results retain OID 16. Use a boolean parameter when connecting to an older
+engine.
+
+Empty VARCHAR and binary binds remain distinct from NULL. A storage type
+that cannot represent an empty value can return error 2233. In simple mode
+a direct empty string in INSERT VALUES or an UPDATE assignment is sent as
+an empty bind. Use SQL NULL explicitly to store a null value. COPY follows
+the separate APPEND rules below.
+
 ## INSERT ... RETURNING
 
-Machbase has no `RETURNING` clause. The listener emulates it for the form
-that GUI grids send: `INSERT INTO t (cols) VALUES (one row) RETURNING col
-[, col ...]`, where every returned column is given in the `VALUES` list as a
-literal or a `$n` parameter (casts allowed). The `INSERT` runs on the engine
-without `RETURNING` and the listener returns the inserted values (no row when
-nothing was inserted). Other forms, e.g. multi-row `VALUES`, `INSERT ...
-SELECT`, `RETURNING *`, or a column filled by a default, are passed to the
-engine unchanged and fail there.
+Use a single VALUES row on a TRANSACTION table and supply every
+primary key column as a literal or bound parameter. The listener checks
+the key before writing and reads the stored row with that key in the same
+transaction. It returns the engine column types and values after conversion.
+In autocommit mode it commits only after successfully reading the row.
+The user needs permission to read the requested columns.
+
+```sql
+CREATE TABLE event_sample (id INTEGER PRIMARY KEY, t TIME(3));
+INSERT INTO event_sample (id,t) VALUES (1,'12:34:56.123789') RETURNING t;
+-- 12:34:56.124
+```
+
+When there is no safe row key, the listener rejects the request before
+inserting. Multi-row statements, RETURNING *, arbitrary output expressions
+and default-generated columns are outside this form.
 
 ## Transactions
 
@@ -135,9 +167,10 @@ block fail with "LOG writes require auto-commit" (2387), and writes to TAG /
 LOOKUP / VOLATILE tables fail with 2388. The listener tracks the
 PostgreSQL transaction status (idle / in transaction / failed): after an error
 further statements fail with `25P02`, and `COMMIT` of a failed transaction
-rolls back. `SAVEPOINT` / `RELEASE` are accepted;
-`ROLLBACK TO SAVEPOINT` fails with `0A000` once a statement that may modify
-data ran after the savepoint. Cursors without `HOLD` are closed at transaction
+rolls back. Native 4.0.5 runs SAVEPOINT, RELEASE and ROLLBACK TO on
+the engine, including after writes. On older servers the listener tracks
+savepoints locally and rejects ROLLBACK TO after a possible write with
+`0A000`. Cursors without `HOLD` are closed at transaction
 end.
 
 In autocommit mode every `INSERT` into a TRANSACTION table commits on its own,
@@ -146,9 +179,20 @@ which limits row-by-row loading to about 1.6k rows/s; wrap batches in
 autocommit mode (`isolation_level="AUTOCOMMIT"` in SQLAlchemy,
 `autocommit=True` in psycopg, `setAutoCommit(true)` in JDBC).
 
-DDL (`CREATE` / `DROP` / `ALTER`) inside a transaction block is run outside
-the transaction (the listener ends the engine transaction, runs the DDL, and
-starts a new one) and a NOTICE `01000` reports it; DDL is never rolled back.
+With a 4.0.5 engine, executing schema DDL, including `TRUNCATE`, `GRANT`
+and `REVOKE`, implicitly commits prior writes. The engine performs this
+commit before checking object existence and privileges. Even if a duplicate
+table or a permission error follows, the prior writes remain committed.
+A syntax error or a rejected request with an active savepoint, cursor or
+Append handle does not commit. Parse, Describe and Bind do not commit.
+
+After successful DDL the connection stays in a transaction block. The next
+`ROLLBACK` undoes only later DML. `now()` still denotes the original
+`BEGIN` time. A warning (01000) accompanies successful DDL in a block.
+After a DDL error, roll back the failed block and check the schema and
+committed data before retrying. On 4.0.4 and older engines the listener
+retains its compatibility path for schema statements before any write.
+Run migrations separately when atomic rollback of a batch is required.
 
 ## Cursors and streaming
 
@@ -209,9 +253,11 @@ df.to_sql("example", engine, if_exists="append", index=False)
 rewrites the PostgreSQL column types: `BIGINT` → `LONG`, `SMALLINT` → `SHORT`,
 `REAL` → `FLOAT`, `DOUBLE PRECISION` / `FLOAT(p>24)` → `DOUBLE`,
 `TIMESTAMP [WITH|WITHOUT TIME ZONE]` → `DATETIME`; `TEXT`, `VARCHAR(n)`,
-`INTEGER` are native. Types without a Machbase equivalent (`BOOLEAN`, `DATE`,
-`TIME`, `BYTEA`, ...) are not rewritten and the engine rejects the DDL, so
-convert such columns before writing. Pass `index=False`: the default index
+`INTEGER` are native. The 4.0.5 engine accepts BOOLEAN, DATE and TIME directly.
+Unsupported column types such as BYTEA can cause CREATE to fail. With
+`if_exists="replace"`, a previous DROP remains effective even if CREATE
+or INSERT fails. Check the target column types before replacing a table.
+Pass `index=False`: the default index
 column is named `index`, a Machbase reserved word. Create LOG or TAG tables
 with Machbase DDL first and use `if_exists="append"`.
 
@@ -237,9 +283,8 @@ COPY (select name, value from example where name = 'tag1') TO STDOUT BINARY
   ignored. The legacy (pre-9.0) option syntax is accepted too.
 - Not supported (`0A000`): server files and `PROGRAM`, `WHERE`, `FORCE_*`,
   `DEFAULT`, `OIDS`, other encodings.
-- `COPY FROM` appends on a separate Machbase connection that lasts as long as
-  the COPY, because Machbase closes a connection on a server-side append
-  error. The PG session stays usable after any COPY error.
+- `COPY FROM` uses the session connection and drains the APPEND response
+  before the next query.
 - `COPY FROM` is **not transactional** (Append is not), even inside
   `BEGIN ... COMMIT`: a failed COPY may have stored part of the rows. The error
   detail reports how many rows were sent.
@@ -293,46 +338,43 @@ the listener uses and their array types. `pg_description`, `pg_attrdef`, and
 Internal catalog types (`aclitem[]`, `xid`, `regproc`, `pg_node_tree`,
 `anyarray`) are returned as `text`.
 
-Indexes and keys: every Machbase index of a visible table is a `pg_class` row
-(`relkind = 'i'`, `relam` = btree, OID = index id) with a `pg_index` row
-(`indkey` etc. as space separated text). Primary keys (the `PRIMARY KEY` of a
-transaction, volatile, or lookup table, index name `__PK_IDX_<table>_<n>`)
-and `UNIQUE` indexes are also reported as `pg_constraint` rows (`contype`
-`p` / `u`, `conkey` as `int2[]`). `pg_get_indexdef(oid[, col, pretty])` and
-`pg_get_constraintdef(oid[, pretty])` return Machbase DDL such as
-`CREATE UNIQUE INDEX tx_u ON sys.tx (b, a)`, `CREATE KEYWORD INDEX lg_kw ON
-sys.lg (msg)`, or `PRIMARY KEY (id)`. `attnotnull` is true for `NOT NULL`
-columns, primary key columns, and the tag name column. Tag table indexes
-belong to an internal table and are not shown; a tag table has no
-constraint, because deleting a row by its tag name would delete every row
-of that tag. If the engine does not expose `M$SYS_INDEXES.RDB_KIND`, only
-the name based primary key detection is used; if index metadata cannot be
-read at all, no indexes are reported.
+Indexes and keys are read from the current database. On Native 4.0.5,
+`M$SYS_INDEXES.RDB_KIND` distinguishes primary, unique and ordinary indexes.
+The listener joins index columns by table and index ID, in key order.
+It retains unique nonzero index OIDs where possible and assigns distinct
+OIDs to Cluster indexes that share ID zero. Primary and unique keys appear
+in `pg_constraint` as well as `pg_index`. Older engines use legacy metadata.
 
-Any other `SELECT` / `WITH` statement that reads a PostgreSQL system catalog
-(`pg_catalog.*`, `information_schema.*`, or a well-known unqualified name such
-as `pg_proc`, `pg_index`, `pg_enum` right after `FROM` / `JOIN`, also in
-subqueries) returns an empty result instead of a syntax error. The column names
-follow the select list and all columns are `text`. If the select list has
-only aggregate calls and no `GROUP BY` (`SELECT count(*) FROM
-pg_catalog.pg_extension WHERE ...`), the answer is one row, as for an empty
-table in PostgreSQL: `count` is `0` (`bigint`) and other aggregates are NULL.
-This lets GUI database
-tools get past their extension, role, index, and constraint lookups.
+TAG indexes appear on the user table only when every indexed column maps
+through `M$SYS_TAG_COLUMNS`. The internal META key is hidden. A tag name can
+repeat across measurements, so it does not identify a unique row in pgwire.
+Native JDBC and ODBC continue to report the logical TAG key.
+
+`pg_attribute.attnotnull` includes implicit constraints on tag names,
+base times and summarized values. AUTO_INCREMENT is reported as identity
+`BY DEFAULT` (`attidentity = 'd'`, `information_schema.columns.is_identity = 'YES'`).
+Generated PostgreSQL DDL describes the visible schema and does not encode
+Machbase-specific TAG storage options.
+
+COUNT(*) over a supported virtual catalog uses the same filters and
+visibility rules as its rows. The listener retains empty answers for known
+introspection probes such as pg_extension and pg_enum. Unrecognized
+catalog queries and unsupported combinations of application data and system
+catalogs can return `0A000`. A metadata read failure propagates to the
+client instead of indicating that the table has no indexes.
 
 `information_schema.tables` and `information_schema.columns` are answered
 from Machbase metadata for single-table queries (`SELECT` list of columns or
 `*`, optional alias, `quote_ident(col)`, `WHERE` with `AND`-combined `=`,
 `<>`, `LIKE`, `IN (...)` on literals or parameters, `LIMIT`). This is what
 the Grafana query builder and many ORMs use to list tables and columns.
-Joins and other forms still return an empty result.
+Unsupported joins and predicates can return `0A000`.
 
 Metadata queries of the following clients are recognized and answered from
-Machbase metadata (verified with pgJDBC 42.7.8 and psql 14):
+Machbase metadata (verified with pgJDBC 42.7.8, 42.7.14 and psql 14):
 
 - JDBC `DatabaseMetaData`: `getCatalogs`, `getSchemas`, `getTables`,
-  `getColumns`, `getPrimaryKeys` (primary key columns, and the tag name
-  column of a tag table),
+  `getColumns`, `getPrimaryKeys` (row keys in declared order),
   `getImportedKeys` / `getExportedKeys` (always empty), `getBestRowIdentifier`,
   and `getTypeInfo`.
 - psql: `\dt [pattern]`, `\d name`, `\d+ name`, `\dn`, `\l`, and `\du`. The
@@ -523,7 +565,16 @@ The Npgsql and Grafana checks run as Docker tests (`TestDockerNpgsql`,
   statements, timeouts.
 - Logs: session start/end and errors at `DEBUG`, query text at `TRACE`.
 - `CancelRequest` is supported (pgx context cancel, JDBC `Statement.cancel`,
-  psycopg `cancel()`).
+  psycopg `cancel()`) with the engine's native cancellation: the session's
+  cancel key and request id are sent on a separate socket, without another
+  login or retained password. With an engine that does not negotiate native
+  cancellation the listener sends a `0A000` notice at login, ignores
+  CancelRequest, returns false for `pg_cancel_backend()`, and rejects positive
+  `statement_timeout` values with `0A000`.
+- When the client connection is lost (EOF or socket error), the running
+  statement is canceled and the engine connection is closed; messages not yet
+  processed are discarded. A `Terminate` message is processed in order, after
+  the messages sent before it, as in PostgreSQL.
 - On shutdown, idle sessions receive `57P01`; running statements are canceled
   after a 5 second grace period.
 
@@ -599,7 +650,7 @@ Server memory stays flat while streaming results.
 - A simple query with several statements is rejected unless the listener
   answers every statement (session control and recognized catalog queries).
 - `INSERT ... RETURNING` is emulated only for single-row `VALUES` whose
-  returned columns are literals or parameters.
+  primary key values are supplied for a TRANSACTION table.
 - `to_sql` creates TRANSACTION tables only, and only with the column types
   listed in [Client examples](#client-examples).
 - Machbase `APPEND` is exposed only through `COPY FROM STDIN`.

@@ -422,8 +422,9 @@ func TestCopyFromProtocol(t *testing.T) {
 	require.Equal(t, []string{"ID", "NAME"}, app.cols)
 	require.Equal(t, [][]any{{"1", "one"}, {"2", nil}}, app.rows)
 	require.True(t, app.closed)
-	// The append connection is closed; the session connection is not.
-	require.True(t, ts.lastDB().isClosed())
+	// COPY runs on the session connection, which stays open.
+	require.Len(t, ts.allDBs(), 1)
+	require.False(t, ts.lastDB().isClosed())
 
 	// All columns of the table.
 	tag, err = conn.CopyFrom(ctx, strings.NewReader("1\ta\t\\N\t\\N\t\\N\n"), "COPY cp FROM STDIN")
@@ -678,26 +679,6 @@ func TestCopyFromOversizedMessageAndEOF(t *testing.T) {
 			require.True(t, db.isClosed())
 		}
 	}
-}
-
-func TestCopyAuxiliaryConnectionFailure(t *testing.T) {
-	ts := startTestServer(t, func(c *Config) {
-		orig := c.Connector
-		opens := 0
-		c.Connector = func(ctx context.Context, user, password string) (DBConn, error) {
-			opens++
-			if opens > 1 {
-				return nil, errors.New("append connection unavailable")
-			}
-			return orig(ctx, user, password)
-		}
-	})
-	conn := ts.mustConnect(t)
-	_, err := conn.CopyFrom(testCtx(t), strings.NewReader("a\n"), "COPY t FROM STDIN")
-	require.Equal(t, codeInternalError, pgErrCode(err))
-	require.ErrorContains(t, err, "append connection unavailable")
-	_, err = execSimple(conn, "select * from t")
-	require.NoError(t, err)
 }
 
 func TestCopyAppendRejection(t *testing.T) {

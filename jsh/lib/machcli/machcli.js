@@ -151,6 +151,11 @@ class Rows {
         }
         let hasNext = this.rows.next(this.ctx);
         if (!hasNext) {
+            // A fetch or conversion failure also ends the iteration; surface it.
+            let err = this.rows.err();
+            if (err) {
+                throw err;
+            }
             return { done: true };
         }
         let buffer = _machcli.RowsScan(this.rows);
@@ -292,6 +297,10 @@ const ColumnType = {
     Blob: 57,
     Binary: 97,
     Datetime: 6,
+    Boolean: 40,
+    Date: 176,
+    Time: 180,
+    LocalTimestamp: 188,
     IPv4: 32,
     IPv6: 36,
     JSON: 61,
@@ -318,6 +327,14 @@ function stringColumnType(colType) {
             return "double";
         case ColumnType.Datetime:
             return "datetime";
+        case ColumnType.Boolean:
+            return "boolean";
+        case ColumnType.Date:
+            return "date";
+        case ColumnType.Time:
+            return "time";
+        case ColumnType.LocalTimestamp:
+            return "timestamp without time zone";
         case ColumnType.Varchar:
             return "varchar";
         case ColumnType.IPv4:
@@ -363,6 +380,14 @@ function columnWidth(colType, length) {
             return 45;
         case ColumnType.Datetime:
             return 31;
+        case ColumnType.Boolean:
+            return 5;
+        case ColumnType.Date:
+            return 10;
+        case ColumnType.Time:
+            return 18;
+        case ColumnType.LocalTimestamp:
+            return 29;
         default:
             return length;
     }

@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/machbase/neo-client/v2/api"
 )
 
 // maxNamedStatements limits the named statements of a session that hold a
@@ -58,6 +59,7 @@ type prepStmt struct {
 	copy *copyStmt
 	ret  *insertReturning // emulated INSERT ... RETURNING
 
+	dynamic   []Column
 	prep      Prepared
 	positions []int // Machbase parameter -> PG parameter index
 
@@ -127,6 +129,8 @@ func errFailedTx() *pgError {
 func (s *session) handleExtended(msg pgproto3.FrontendMessage) *pgError {
 	switch m := msg.(type) {
 	case *pgproto3.Parse:
+		s.setRunning(true)
+		defer s.setRunning(false)
 		return s.handleParse(m)
 	case *pgproto3.Bind:
 		return s.handleBind(m)
@@ -208,10 +212,12 @@ func (s *session) handleParse(m *pgproto3.Parse) *pgError {
 				st.kind, st.sql = stmtDDL, rewriteCreateTable(st.sql, st.toks)
 			} else if ir := parseInsertReturning(st.sql, st.toks); ir != nil {
 				st.kind, st.ret = stmtEngine, ir
+				if e := s.planReturning(ir); e != nil {
+					return e
+				}
 				if perr := s.prepareEngine(st, ir.sql); perr != nil {
 					return perr
 				}
-				ir.resolve(st.paramOIDs)
 			} else {
 				st.kind = stmtEngine
 				if perr := s.prepareEngine(st, st.sql); perr != nil {
@@ -310,6 +316,12 @@ func (s *session) prepareEngine(st *prepStmt, sql string) *pgError {
 			st.paramOIDs[pg], described[pg] = paramOIDOf(params[j]), true
 		}
 	}
+	if prep.IsSelect() {
+		if e := s.describeDynamic(st, ph.sql); e != nil {
+			st.close()
+			return e
+		}
+	}
 	return nil
 }
 
@@ -321,6 +333,9 @@ func (s *session) stmtColumns(st *prepStmt) ([]Column, *pgError) {
 			return st.ret.cols, nil
 		}
 		if st.prep != nil && st.prep.IsSelect() {
+			if st.dynamic != nil {
+				return st.dynamic, nil
+			}
 			return st.prep.Columns(), nil
 		}
 	case stmtCatalog:
@@ -373,6 +388,7 @@ func (s *session) handleBind(m *pgproto3.Bind) *pgError {
 	srcOIDs := make([]uint32, n)
 	for i, src := range m.Parameters {
 		if src == nil {
+			srcOIDs[i] = st.paramOIDs[i]
 			continue
 		}
 		oid := st.paramOIDs[i]
@@ -552,7 +568,7 @@ func (s *session) startPortal(p *portal) *pgError {
 		}
 		finish(tag)
 	case stmtDDL:
-		return s.runDDLInTx(func() *pgError {
+		return s.runDDLInTx(st.toks, func() *pgError {
 			res, err := s.db.Exec(context.Background(), st.sql)
 			if err != nil {
 				if s.tx != txIdle {
@@ -577,6 +593,14 @@ func (s *session) startPortal(p *portal) *pgError {
 			if st.prep == nil {
 				return newError(codeInvalidSQLStatementName, "prepared statement %q was deallocated", st.name)
 			}
+			if st.ret != nil {
+				out, tag, e := s.insertAndRead(st.ret, st.toks, p.params, func() (Result, error) { return st.prep.Execute(context.Background(), p.args) })
+				if e != nil {
+					return e
+				}
+				p.res, p.tag = out, tag
+				return nil
+			}
 			r, err := st.prep.Execute(context.Background(), p.args)
 			if err != nil {
 				if s.tx != txIdle && !isReadOnlyStatement(st.toks) {
@@ -594,16 +618,24 @@ func (s *session) startPortal(p *portal) *pgError {
 			return nil
 		}
 		if res.IsSelect() {
+			if st.dynamic != nil {
+				cols := res.Columns()
+				if len(cols) != len(p.cols) {
+					res.Close()
+					return newError(codeDatatypeMismatch, "dynamic result shape changed")
+				}
+				for i, col := range cols {
+					if p.cols[i].Type != api.SqlTypeUnknown && pgTypeOf(col).OID != pgTypeOf(p.cols[i]).OID {
+						res.Close()
+						return newError(codeDatatypeMismatch, "dynamic result type changed at column %d", i+1)
+					}
+				}
+			}
 			p.res = res
 			return nil
 		}
 		tag := s.completionTag(res, st.toks)
-		n := res.RowsAffected()
 		res.Close()
-		if st.ret != nil && st.kind == stmtEngine {
-			p.res, p.tag = st.ret.result(p.params, n), tag
-			return nil
-		}
 		finish(tag)
 	}
 	return nil

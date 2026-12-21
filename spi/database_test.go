@@ -348,6 +348,10 @@ func TestColumnTypesToDataTypes(t *testing.T) {
 		{name: "c11", dbType: "INT32_ARRAY", scanType: reflect.TypeOf(api.Array{})},
 		{name: "c12", dbType: "DOUBLE_ARRAY", scanType: reflect.TypeOf(api.Array{})},
 		{name: "c13", dbType: "DECIMAL_ARRAY", scanType: reflect.TypeOf(api.Array{})},
+		{name: "c14", dbType: "BOOLEAN", scanType: reflect.TypeOf(false)},
+		{name: "c15", dbType: "DATE", scanType: reflect.TypeOf("")},
+		{name: "c16", dbType: "TIME", scanType: reflect.TypeOf("")},
+		{name: "c17", dbType: "TIMESTAMP WITHOUT TIME ZONE", scanType: reflect.TypeOf("")},
 	})
 
 	got := ColumnTypesToDataTypes(colTypes)
@@ -365,6 +369,10 @@ func TestColumnTypesToDataTypes(t *testing.T) {
 		api.DataTypeInt32Array,
 		api.DataTypeDoubleArray,
 		api.DataTypeDecimalArray,
+		api.DataTypeBoolean,
+		api.DataTypeString,
+		api.DataTypeString,
+		api.DataTypeString,
 	}, got)
 }
 
@@ -403,6 +411,8 @@ func TestMakeBuffer(t *testing.T) {
 		{name: "def_bool", dbType: "BOOLEAN", scanType: reflect.TypeOf(struct{}{})},
 		{name: "def_time", dbType: "DATE", scanType: reflect.TypeOf(struct{}{})},
 		{name: "def_any", dbType: "MYSTERY", scanType: reflect.TypeOf(struct{}{})},
+		{name: "n_bool", dbType: "BOOLEAN", scanType: reflect.TypeOf(false), nullable: boolPtr(true)},
+		{name: "bool", dbType: "BOOLEAN", scanType: reflect.TypeOf(false), nullable: boolPtr(false)},
 	})
 
 	got := MakeBuffer(colTypes)
@@ -421,6 +431,8 @@ func TestMakeBuffer(t *testing.T) {
 	require.IsType(t, &sql.NullBool{}, got[11])
 	require.IsType(t, &sql.NullTime{}, got[12])
 	require.IsType(t, new(interface{}), got[13])
+	require.IsType(t, &sql.NullBool{}, got[14])
+	require.IsType(t, new(bool), got[15])
 }
 
 func TestMakeUserMessage(t *testing.T) {

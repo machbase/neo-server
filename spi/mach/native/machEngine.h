@@ -7,6 +7,7 @@
 #ifndef _MMI_ENGINE_H_
 #define _MMI_ENGINE_H_
 
+#define MACH_DATA_TYPE_UNKNOWN  (-1) /* 실행 전 미지정 메타데이터 */
 #define MACH_DATA_TYPE_INT16    0
 #define MACH_DATA_TYPE_INT32    1
 #define MACH_DATA_TYPE_INT64    2
@@ -24,7 +25,32 @@
 #define MACH_DATA_TYPE_JSON     14
 #define MACH_DATA_TYPE_DECIMAL  15
 #define MACH_DATA_TYPE_VECTOR   16
-#define MACH_DATA_TYPE_MAX      17
+#define MACH_DATA_TYPE_BOOLEAN  17
+#define MACH_DATA_TYPE_DATE     18
+#define MACH_DATA_TYPE_TIME     19
+#define MACH_DATA_TYPE_LOCAL_TIMESTAMP 20
+#define MACH_DATA_TYPE_MAX      21
+
+typedef struct MachEngineDate
+{
+    int mYear;
+    int mMonth;
+    int mDay;
+} MachEngineDate;
+
+typedef struct MachEngineTime
+{
+    int mHour;
+    int mMinute;
+    int mSecond;
+    int mNanosecond;
+} MachEngineTime;
+
+typedef struct MachEngineLocalTimestamp
+{
+    MachEngineDate mDate;
+    MachEngineTime mTime;
+} MachEngineLocalTimestamp;
 
 #define MACH_ENGINE_NULLABLE_NO       0
 #define MACH_ENGINE_NULLABLE_YES      1
@@ -81,6 +107,10 @@ typedef struct MachEngineAppendDateTimeStruct
 
 typedef union MachEngineAppendParamData
 {
+    short                           mBoolean;
+    int                             mDateDays;  /* days since 2000-01-01 */
+    MachEngineLocalTimestamp        mLocalTimestamp;
+    long long                       mTimeNanos; /* nanoseconds since midnight */
     short                           mShort;
     unsigned short                  mUShort;
     int                             mInteger;
@@ -141,6 +171,10 @@ typedef struct MachEngineParamInfo
 /* DECIMAL bind는 mVar에 canonical decimal 문자열을 지정한다. */
 typedef union MachEngineBindParamData
 {
+    short                           mBoolean;
+    MachEngineDate                  mDate;
+    MachEngineLocalTimestamp        mLocalTimestamp;
+    MachEngineTime                  mTime;
     short                           mShort;
     unsigned short                  mUShort;
     int                             mInteger;
@@ -215,6 +249,13 @@ int MachConnect(void*  aEnvHandle,
                 char*  aPassword,
                 void** aConHandle);
 
+int MachConnectWithTimezone(void*  aEnvHandle,
+                            char*  aUserName,
+                            char*  aPassword,
+                            char*  aDatabaseName,
+                            char*  aTimezone,
+                            void** aConHandle);
+
 int MachConnectEx(void*  aEnvHandle,
                   char*  aUserName,
                   char*  aPassword,
@@ -227,6 +268,12 @@ int MachConnectEx(void*  aEnvHandle,
 int MachConnectNoAuth(void*  aEnvHandle,
                       char*  aUserName,
                       void** aConHandle);
+
+int MachConnectNoAuthWithTimezone(void*  aEnvHandle,
+                                  char*  aUserName,
+                                  char*  aDatabaseName,
+                                  char*  aTimezone,
+                                  void** aConHandle);
 
 int MachConnectNoAuthEx(void*  aEnvHandle,
                         char*  aUserName,
@@ -271,11 +318,44 @@ int MachUserAuth(void* aEnvHandle,
  */
 int MachErrorCode(void* aHandle);
 char* MachErrorMsg(void* aHandle);
+/* 오류가 없으면 00000, 증명할 수 없는 위치와 번호는 0이다. */
+const char *MachErrorSQLState(void *aHandle);
+int MachErrorPosition(void *aHandle);
+int MachErrorColumn(void *aHandle);
+int MachErrorParameter(void *aHandle);
 
 /**
  * @brief get current connected handle count
  */
 int MachGetConnectionCount(void* aEnvHandle);
+
+/* Express 저장소의 마지막 성공 측정 상태. GiB = 1024^3 bytes. */
+#define MACH_EXPRESS_STORAGE_NOT_APPLICABLE 0
+#define MACH_EXPRESS_STORAGE_UNMEASURED     1
+#define MACH_EXPRESS_STORAGE_NORMAL         2
+#define MACH_EXPRESS_STORAGE_WARNING        3  /* 기준 이상, 조회 제한 이하 */
+#define MACH_EXPRESS_STORAGE_EXCEEDED       4  /* 조회 제한 초과 */
+
+typedef struct MachEngineExpressStorageStatus
+{
+    int                mState;
+    int                mIsLowerBound; /* 조기 종료 시 1 */
+    unsigned long long mMeasuredBytes;
+    long long          mMeasuredAt;   /* UTC Unix 초. 측정값이 없으면 0 */
+} MachEngineExpressStorageStatus;
+
+/* MachStartupDB 성공 후 호출한다. 성공은 0, 오류 시 출력은 갱신하지 않는다. */
+int MachGetExpressStorageStatus(void* aEnvHandle, MachEngineExpressStorageStatus* aStatus);
+
+typedef struct MachEngineExpressStorageStatusV2
+{
+    MachEngineExpressStorageStatus mStatus;
+    unsigned long long mBaseBytes;
+    unsigned long long mTraceWarningBytes;
+    unsigned long long mLimitBytes;
+} MachEngineExpressStorageStatusV2;
+
+int MachGetExpressStorageStatusV2(void* aEnvHandle, MachEngineExpressStorageStatusV2* aStatus);
 
 /*************************SQL Function*********************************/
 
@@ -312,7 +392,7 @@ int MachDirectExecute(void* aMachStmt, char* aSQL);
  * Statement type values are stable protocol identifiers and are never reused.
  * DDL: 1-29
  * BACKUP/RESTORE/MOUNT: 100-108
- * DCL/ALTER SYSTEM/TRANSACTION CONTROL: 256-281, 489
+ * DCL/ALTER SYSTEM/TRANSACTION CONTROL: 256-282, 489, 497-499
  * SELECT: 512
  * INSERT: 513
  * DELETE: 514-518
@@ -374,6 +454,10 @@ int MachColumnData(void* aMachStmt, int aColumnIndex, void* aDest, int aBufSize,
 /**
  * @brief retrieve the column value by column type
  */
+int MachColumnDataBoolean(void* aMachStmt, int aColumnIndex, int* aDest, char* aIsNull);
+int MachColumnDataDate(void* aMachStmt, int aColumnIndex, MachEngineDate* aDest, char* aIsNull);
+int MachColumnDataLocalTimestamp(void* aMachStmt, int aColumnIndex, MachEngineLocalTimestamp* aDest, char* aIsNull);
+int MachColumnDataTime(void* aMachStmt, int aColumnIndex, MachEngineTime* aDest, char* aIsNull);
 int MachColumnDataInt16(void* aMachStmt, int aColumnIndex, short* aDest, char* aIsNull);
 int MachColumnDataInt32(void* aMachStmt, int aColumnIndex, int* aDest, char* aIsNull);
 int MachColumnDataInt64(void* aMachStmt, int aColumnIndex, long long* aDest, char* aIsNull);
@@ -404,6 +488,10 @@ int MachDecimalSetNull(void* aMachStmt, MachEngineDecimal* aDecimal);
  * @param [in] aParamNo bind variable index
  * @param [in] aValue bind value
  */
+int MachBindBoolean(void* aMachStmt, int aParamNo, int aValue);
+int MachBindDate(void* aMachStmt, int aParamNo, const MachEngineDate* aValue);
+int MachBindLocalTimestamp(void* aMachStmt, int aParamNo, const MachEngineLocalTimestamp* aValue);
+int MachBindTime(void* aMachStmt, int aParamNo, const MachEngineTime* aValue);
 int MachBindInt32(void* aMachStmt, int aParamNo, int aValue);
 int MachBindInt64(void* aMachStmt, int aParamNo, long long aValue);
 int MachBindDouble(void* aMachStmt, int aParamNo, double aValue);

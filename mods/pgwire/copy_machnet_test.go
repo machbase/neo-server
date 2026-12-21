@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// COPY FROM appends on the session connection, which must survive
+// server-side rejections.
 func TestMachnetCopy(t *testing.T) {
 	ts := startMachServer(t)
 	ctx := context.Background()
@@ -82,8 +84,8 @@ func TestMachnetCopy(t *testing.T) {
 		tag, err := pc.CopyTo(ctx, &buf, "COPY (SELECT id, name, memo FROM copy_log WHERE id >= 20 ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER)")
 		require.NoError(t, err)
 		require.Equal(t, "COPY 2", tag.String())
-		// Machbase stores the empty string of row 21 as NULL.
-		require.Equal(t, "id,name,memo\n20,\"a,b\",\"multi\nline\"\n21,,\n", buf.String())
+		// The quoted empty memo of row 21 is preserved as an empty string, unlike the unquoted NULL name.
+		require.Equal(t, "id,name,memo\n20,\"a,b\",\"multi\nline\"\n21,,\"\"\n", buf.String())
 
 		buf.Reset()
 		tag, err = pc.CopyTo(ctx, &buf, "COPY (SELECT id, name, ts FROM copy_log WHERE id = 11) TO STDOUT")
@@ -111,8 +113,8 @@ func TestMachnetCopy(t *testing.T) {
 		require.ErrorAs(t, err, &pgErr)
 		require.Equal(t, "22P02", pgErr.Code)
 
-		// The server rejects a tag row without a name, which closes the
-		// append connection but not the session.
+		// The server rejects a tag row without a name; the session
+		// connection stays usable.
 		_, err = pc.CopyFrom(ctx, strings.NewReader("\\N\t2024-01-01 00:00:00\t1\n"), "COPY copy_tag FROM STDIN")
 		require.Error(t, err)
 

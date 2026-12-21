@@ -684,9 +684,15 @@ func InstallNeoEngineX(ver string) error {
 	return installArtifact(engineArtifact(ver, runtime.GOOS, runtime.GOARCH), true)
 }
 
+const engineHeader = "machEngine.h"
+
 type releaseArtifact struct {
 	version, name, url, destination, required string
 	web                                       bool
+}
+
+func (a releaseArtifact) includes(name string) bool {
+	return a.web || name == a.required || name == engineHeader
 }
 
 func webArtifact(ver string) releaseArtifact {
@@ -803,19 +809,16 @@ func validateArtifact(path string, a releaseArtifact) error {
 		return err
 	}
 	defer archive.Close()
-	found := false
 	seen := make(map[string]bool)
 	for _, file := range archive.File {
 		name := file.Name
+		_, duplicate := seen[name]
 		if !fs.ValidPath(strings.TrimSuffix(name, "/")) || !filepath.IsLocal(filepath.FromSlash(name)) ||
-			strings.Contains(name, `\`) || seen[name] ||
+			strings.Contains(name, `\`) || duplicate ||
 			(!file.FileInfo().IsDir() && !file.Mode().IsRegular()) {
 			return fmt.Errorf("invalid archive entry %q", name)
 		}
-		seen[name] = true
-		if name == a.required && file.Mode().IsRegular() {
-			found = true
-		}
+		seen[name] = file.Mode().IsRegular()
 		if file.FileInfo().IsDir() {
 			continue
 		}
@@ -832,8 +835,11 @@ func validateArtifact(path string, a releaseArtifact) error {
 			return closeErr
 		}
 	}
-	if !found {
+	if !seen[a.required] {
 		return fmt.Errorf("archive missing %s", a.required)
+	}
+	if !a.web && !seen[engineHeader] {
+		return fmt.Errorf("archive missing %s", engineHeader)
 	}
 	return nil
 }
@@ -846,7 +852,7 @@ func artifactInstalled(path string, a releaseArtifact) (bool, error) {
 	defer archive.Close()
 	expected := make(map[string]bool)
 	for _, entry := range archive.File {
-		if entry.FileInfo().IsDir() || (!a.web && entry.Name != a.required) {
+		if entry.FileInfo().IsDir() || !a.includes(entry.Name) {
 			continue
 		}
 		expected[entry.Name] = true
@@ -928,7 +934,7 @@ func extractArtifact(path string, a releaseArtifact) error {
 		return err
 	}
 	for _, entry := range archive.File {
-		if entry.FileInfo().IsDir() || (!a.web && entry.Name != a.required) {
+		if entry.FileInfo().IsDir() || !a.includes(entry.Name) {
 			continue
 		}
 		dst := filepath.Join(output, filepath.FromSlash(entry.Name))
@@ -956,18 +962,53 @@ func extractArtifact(path string, a releaseArtifact) error {
 			return writeCloseErr
 		}
 	}
-	if !a.web {
-		if err := os.MkdirAll(a.destination, 0755); err != nil {
-			return err
-		}
-		return os.Rename(filepath.Join(output, a.required), filepath.Join(a.destination, a.required))
-	}
 	backup := filepath.Join(stage, "previous")
-	keepBackup, err := replaceWebUI(output, a.destination, backup, os.Rename)
+	var keepBackup bool
+	if a.web {
+		keepBackup, err = replaceWebUI(output, a.destination, backup, os.Rename)
+	} else {
+		keepBackup, err = replaceEngine(output, a.destination, backup, a.required)
+	}
 	if keepBackup {
 		stage = ""
 	}
 	return err
+}
+
+func replaceEngine(output, destination, backup, library string) (bool, error) {
+	if err := os.MkdirAll(destination, 0755); err != nil {
+		return false, err
+	}
+	header := filepath.Join(destination, engineHeader)
+	info, err := os.Lstat(header)
+	hadHeader := err == nil
+	if hadHeader {
+		if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+			return false, fmt.Errorf("replace engine header: unsupported file type at %s", header)
+		}
+		if err := os.Rename(header, backup); err != nil {
+			return false, fmt.Errorf("backup engine header: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return false, err
+	}
+
+	err = os.Rename(filepath.Join(output, engineHeader), header)
+	if err == nil {
+		err = os.Rename(filepath.Join(output, library), filepath.Join(destination, library))
+		if err == nil {
+			return false, nil
+		}
+		if !hadHeader {
+			return false, errors.Join(err, os.Remove(header))
+		}
+	}
+	if hadHeader {
+		if restoreErr := os.Rename(backup, header); restoreErr != nil {
+			return true, fmt.Errorf("install engine: %v; restore previous header from %s: %w", err, backup, restoreErr)
+		}
+	}
+	return false, err
 }
 
 func replaceWebUI(output, destination, backup string, rename func(string, string) error) (bool, error) {

@@ -66,12 +66,14 @@ type session struct {
 	// the TLS upgrade, so Server.Stop may use it from another goroutine.
 	rawConn net.Conn
 
-	// password is kept to open the control connection that cancels a
-	// running statement (CancelRequest). sid is the Machbase session id.
-	password string
-	sid      uint64
-	execMu   sync.Mutex
-	running  bool
+	cancelMode cancelMode
+	activeSeq  atomic.Uint64
+	cancelRows atomic.Bool
+	incoming   chan frontendPacket
+	readerStop chan struct{}
+	readerDone chan struct{}
+	execMu     sync.Mutex
+	running    bool
 	// stmtTimer cancels the running statement when statement_timeout
 	// expires; timedOut tells the error report that it did.
 	stmtTimer *time.Timer
@@ -174,6 +176,11 @@ func (s *session) run() {
 		if r := recover(); r != nil {
 			s.srv.log.Errorf("session panic: %v", r)
 		}
+		if s.readerStop != nil {
+			close(s.readerStop)
+			s.shutdown()
+			<-s.readerDone
+		}
 		if s.db != nil {
 			s.closePortals(true, false)
 			s.closeStatements(true)
@@ -196,6 +203,10 @@ func (s *session) run() {
 	}
 	s.conn.SetDeadline(time.Time{})
 	s.waitingQuery = true
+	s.incoming = make(chan frontendPacket, 8)
+	s.readerStop = make(chan struct{})
+	s.readerDone = make(chan struct{})
+	go s.readFrontend()
 	if err := s.serve(); err != nil {
 		s.logIOError("session", err)
 	}
@@ -351,18 +362,37 @@ func (s *session) startup() (bool, error) {
 		return false, s.fatal(newFatal(codeConnectionFailure, "could not connect to Machbase: %v", err))
 	}
 	s.db = db
+	if s.nativeSession() {
+		for _, sql := range []string{"ALTER SESSION SET STANDARD_CONFORMING_STRINGS=ON", "ALTER SESSION SET DETAILED_ERRORS=ON"} {
+			if perr := s.execEngineSilent(sql); perr != nil {
+				return false, s.fatal(newFatal(perr.Code, "%s", perr.Message))
+			}
+		}
+	}
+	if perr := s.syncEngineZone(s.params.loc); perr != nil {
+		return false, s.fatal(newFatal(perr.Code, "%s", perr.Message))
+	}
 	s.be.SetMaxBodyLen(s.srv.cfg.MaxMessageSize)
 
 	pid, secret := newCancelKey()
 	s.srv.mu.Lock()
 	s.pid, s.secret = pid, secret
-	s.password, s.sid = pw.Password, db.SessionID()
+	if supportsNativeCancel(db) {
+		s.cancelMode = cancelNative
+	}
+	pw.Password = ""
 	s.srv.mu.Unlock()
+	if s.cancelMode == cancelUnsupported && s.params.statementTimeout > 0 {
+		return false, s.fatal(newFatal(codeFeatureNotSupported, "statement_timeout requires query cancellation"))
+	}
 	s.authed = true
 	s.started = time.Now()
 	s.srv.stats.sessions.Add(1)
 	s.srv.stats.active.Add(1)
 	s.be.Send(&pgproto3.AuthenticationOk{})
+	if s.cancelMode == cancelUnsupported {
+		s.sendNotice(codeFeatureNotSupported, "server does not support query cancellation or statement_timeout")
+	}
 	for _, name := range reportedParams {
 		v, _ := s.paramValue(name)
 		s.be.Send(&pgproto3.ParameterStatus{Name: name, Value: v})
@@ -585,7 +615,7 @@ func (s *session) serve() error {
 		if s.armReadDeadline() {
 			return s.fatal(newFatal(codeAdminShutdown, "terminating connection due to administrator command"))
 		}
-		msg, err := s.be.Receive()
+		msg, err := s.receiveFrontend()
 		if err != nil {
 			var tooLong *pgproto3.ExceededMaxBodyLenErr
 			if errors.As(err, &tooLong) {
@@ -795,7 +825,7 @@ func (s *session) execStatement(stmt string) *pgError {
 	}
 	if isDDL(toks) {
 		stmt = rewriteCreateTable(stmt, toks)
-		return s.runDDLInTx(func() *pgError { return s.execEngine(stmt, toks) })
+		return s.runDDLInTx(toks, func() *pgError { return s.execEngine(stmt, toks) })
 	}
 	return s.execEngine(stmt, toks)
 }
@@ -821,6 +851,9 @@ func (s *session) engineError(err error) *pgError {
 	}
 	perr := toPgError(err)
 	var de *DBError
+	if errors.As(err, &de) && de.Code == 2860 {
+		return newFatal(codeConnectionFailure, "%s", de.Message)
+	}
 	if s.tx != txIdle && errors.As(err, &de) && de.Code == machbaseNotSupportedInTxCode {
 		// Machbase rejects DDL and similar statements inside its transaction.
 		perr.Code = codeActiveSQLTransaction
@@ -869,6 +902,13 @@ func (s *session) execControl(ctl control, sql string) (Result, string, *pgError
 		if s.tx == txIdle {
 			return nil, "", newError(codeNoActiveSQLTransaction, "SAVEPOINT can only be used in transaction blocks")
 		}
+		// Keep PG identifier semantics (including shadowed and quoted names)
+		// independent of the engine's identifier case and length rules.
+		if s.nativeSession() {
+			if e := s.execEngineSilent("SAVEPOINT pgwire_sp_" + strconv.Itoa(len(s.savepoints))); e != nil {
+				return nil, "", e
+			}
+		}
 		s.savepoints = append(s.savepoints, savepoint{name: ctl.name, writes: s.writes})
 	case ctlRelease:
 		if s.tx == txIdle {
@@ -877,6 +917,11 @@ func (s *session) execControl(ctl control, sql string) (Result, string, *pgError
 		i := s.findSavepoint(ctl.name)
 		if i < 0 {
 			return nil, "", newError(codeInvalidSavepointSpec, "savepoint %q does not exist", ctl.name)
+		}
+		if s.nativeSession() {
+			if e := s.execEngineSilent("RELEASE SAVEPOINT pgwire_sp_" + strconv.Itoa(i)); e != nil {
+				return nil, "", e
+			}
 		}
 		s.savepoints = s.savepoints[:i]
 	case ctlRollbackTo:
@@ -887,7 +932,12 @@ func (s *session) execControl(ctl control, sql string) (Result, string, *pgError
 		if i < 0 {
 			return nil, "", newError(codeInvalidSavepointSpec, "savepoint %q does not exist", ctl.name)
 		}
-		if s.writes > s.savepoints[i].writes {
+		if s.nativeSession() {
+			if e := s.execEngineSilent("ROLLBACK TO SAVEPOINT pgwire_sp_" + strconv.Itoa(i)); e != nil {
+				return nil, "", e
+			}
+			s.writes = s.savepoints[i].writes
+		} else if s.writes > s.savepoints[i].writes {
 			perr := newError(codeFeatureNotSupported,
 				"ROLLBACK TO SAVEPOINT is not supported after statements that may modify data")
 			perr.Hint = "Roll back the whole transaction."
@@ -985,14 +1035,37 @@ func (s *session) findSavepoint(name string) int {
 	return -1
 }
 
+func (s *session) syncEngineZone(loc *time.Location) *pgError {
+	if engine, ok := s.db.(interface {
+		setEngineZone(context.Context, string) error
+	}); ok {
+		if err := engine.setEngineZone(context.Background(), loc.String()); err != nil {
+			return s.engineError(err)
+		}
+	}
+	return nil
+}
+
 // setParam applies "SET name = value" or "set_config(name, value, false)".
 func (s *session) setParam(name, value string) *pgError {
 	if strings.EqualFold(name, "search_path") {
 		return s.setSearchPath(value)
 	}
+	if s.cancelMode == cancelUnsupported && strings.EqualFold(name, "statement_timeout") {
+		if d, err := parsePgDuration(value); err == nil && d > 0 {
+			return newError(codeFeatureNotSupported, "statement_timeout requires query cancellation")
+		}
+	}
+	previous := s.params
 	reported, err := s.params.setParam(name, value)
 	if err != nil {
 		return toPgError(err)
+	}
+	if reported == "TimeZone" {
+		if perr := s.syncEngineZone(s.params.loc); perr != nil {
+			s.params = previous
+			return perr
+		}
 	}
 	s.reportParam(reported)
 	return nil
@@ -1010,6 +1083,11 @@ func (s *session) reportParam(name string) {
 }
 
 func (s *session) resetParam(name string) *pgError {
+	if strings.EqualFold(name, "all") || strings.EqualFold(name, "timezone") {
+		if perr := s.syncEngineZone(time.UTC); perr != nil {
+			return perr
+		}
+	}
 	switch strings.ToLower(name) {
 	case "all":
 		s.params = defaultSessionParams()
@@ -1043,7 +1121,7 @@ func (s *session) execEngine(sql string, toks []token) *pgError {
 	if ir := parseInsertReturning(sql, toks); ir != nil && ir.literal() {
 		return s.execInsertReturning(ir, toks)
 	}
-	res, err := s.db.Exec(context.Background(), sql)
+	res, err := s.execInput(sql, toks)
 	if err != nil {
 		if s.tx != txIdle && !isReadOnlyStatement(toks) {
 			s.writes++
@@ -1062,7 +1140,12 @@ func (s *session) execEngine(sql string, toks []token) *pgError {
 // as a possible write in a transaction block.
 func (s *session) completionTag(res Result, toks []token) string {
 	if s.tx != txIdle {
-		s.writes++
+		if isDDL(toks) && s.engineCommitsDDL() {
+			s.writes, s.ddlWrites = 0, 0
+			s.sendNotice(codeWarning, "Machbase commits pending changes before DDL. ROLLBACK cannot undo prior changes or this DDL.")
+		} else {
+			s.writes++
+		}
 	}
 	n := res.RowsAffected()
 	switch {
@@ -1106,7 +1189,7 @@ func commandTag(toks []token) string {
 	loop:
 		for _, w := range words[1:] {
 			switch w {
-			case "or", "replace", "tag", "log", "volatile", "lookup", "unique", "bitmap", "keyword", "redblack", "lsm":
+			case "or", "replace", "tag", "log", "transaction", "volatile", "lookup", "unique", "bitmap", "keyword", "redblack", "lsm":
 				continue
 			}
 			tag += " " + strings.ToUpper(w)
@@ -1121,6 +1204,12 @@ func (s *session) setRunning(v bool) {
 	defer s.execMu.Unlock()
 	s.running = v
 	s.stmtSeq++
+	if v {
+		s.cancelRows.Store(false)
+		s.activeSeq.Store(s.stmtSeq)
+	} else {
+		s.activeSeq.Store(0)
+	}
 	if s.stmtTimer != nil {
 		s.stmtTimer.Stop()
 		s.stmtTimer = nil
@@ -1152,11 +1241,13 @@ func (s *session) runCancels(ctl *control) {
 	}
 }
 
-// cancelRunning cancels the statement that the session is running, if any,
-// with ALTER SYSTEM CANCEL SESSION on a short-lived connection of the same
-// user. execMu is held so that the cancel cannot hit a later statement.
-func (s *session) cancelRunning() {
+// Match the execution observed before scheduling the cancel goroutine.
+func (s *session) cancelGeneration(seq uint64) {
 	s.execMu.Lock()
+	if seq == 0 || seq != s.stmtSeq {
+		s.execMu.Unlock()
+		return
+	}
 	defer s.execMu.Unlock()
 	s.cancelLocked()
 }
@@ -1169,24 +1260,16 @@ func (s *session) cancelLocked() {
 		s.copyCanceled.Store(true)
 		return
 	}
-	if s.sid == 0 {
+	if s.cancelMode == cancelUnsupported {
+		s.srv.log.Debugf("session %d: query cancellation unavailable", s.pid)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cancelTimeout)
 	defer cancel()
-	db, err := s.srv.cfg.Connector(ctx, s.dbUser, s.password)
-	if err != nil {
-		s.srv.log.Warnf("session %d: cancel connection failed: %v", s.pid, err)
-		return
+	s.cancelRows.Store(true)
+	if err := s.db.(QueryCanceler).Cancel(ctx); err != nil {
+		s.srv.log.Warnf("session %d: native cancel failed: %v", s.pid, err)
 	}
-	defer db.Close()
-	res, err := db.Exec(ctx, "ALTER SYSTEM CANCEL SESSION "+strconv.FormatUint(s.sid, 10))
-	if err != nil {
-		s.srv.log.Debugf("session %d: cancel failed: %v", s.pid, err)
-		return
-	}
-	res.Close()
-	s.srv.log.Debugf("session %d: cancel requested for Machbase session %d", s.pid, s.sid)
 }
 
 // deadlineWriter sets a write deadline before each write to the client.

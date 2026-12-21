@@ -1,7 +1,6 @@
 package pgwire
 
 import (
-	"context"
 	"sort"
 	"strconv"
 	"strings"
@@ -826,7 +825,7 @@ func (vc *vcatRun) attributeRows(hint map[string]any) ([]metaRow, *pgError) {
 				"attlen": typeLen(pt), "attnum": int16(c.pos), "attcacheoff": int32(-1),
 				"atttypmod": pt.TypeMod, "attndims": ndims, "attcompression": "",
 				"attnotnull": c.notNull(), "atthasdef": false, "atthasmissing": false,
-				"attidentity": "", "attgenerated": "", "attisdropped": false, "attislocal": true,
+				"attidentity": c.identity(), "attgenerated": "", "attisdropped": false, "attislocal": true,
 				"attinhcount": int16(0), "attcollation": uint32(0),
 			}
 			if typ != nil {
@@ -850,8 +849,7 @@ func (s *session) columnsOf(tables []tableInfo) ([][]columnInfo, *pgError) {
 	if len(tables) == 0 {
 		return ret, nil
 	}
-	rows, perr := s.queryRows(context.Background(),
-		"SELECT TABLE_ID, NAME, TYPE, LENGTH, PRECISION, SCALE, FLAG, ID FROM M$SYS_COLUMNS ORDER BY TABLE_ID, ID")
+	rows, perr := s.columnRows(tables[0], true)
 	if perr != nil {
 		return nil, perr
 	}
@@ -865,7 +863,7 @@ func (s *session) columnsOf(tables []tableInfo) ([][]columnInfo, *pgError) {
 		}
 	}
 	for i, t := range tables {
-		ret[i] = parseColumns(byID[t.id])
+		ret[i] = parseColumns(t, byID[t.id])
 	}
 	return ret, nil
 }
@@ -947,6 +945,7 @@ var pgBaseTypes = []pgTypeRow{
 	{oid: oidBpchar, name: "bpchar", len: -1, category: "S", array: 1014, io: "bpchar", modio: "bpchar", align: "i", storage: "x", collation: 100, desc: "'char(length)' blank-padded string, fixed storage length"},
 	{oid: oidVarchar, name: "varchar", len: -1, category: "S", array: 1015, io: "varchar", modio: "varchar", align: "i", storage: "x", collation: 100, desc: "'varchar(length)' non-blank-padded string, variable storage length"},
 	{oid: oidDate, name: "date", len: 4, byval: true, category: "D", array: 1182, io: "date_", align: "i", storage: "p", desc: "date"},
+	{oid: oidTime, name: "time", len: 8, byval: true, category: "D", array: 1183, io: "time_", modio: "time", align: "d", storage: "p", desc: "time of day"},
 	{oid: oidTimestamp, name: "timestamp", len: 8, byval: true, category: "D", array: 1115, io: "timestamp_", modio: "timestamp", align: "d", storage: "p", desc: "date and time"},
 	{oid: oidTimestamptz, name: "timestamptz", len: 8, byval: true, category: "D", preferred: true, array: 1185, io: "timestamptz_", modio: "timestamptz", align: "d", storage: "p", desc: "date and time with time zone"},
 	{oid: oidNumeric, name: "numeric", len: -1, category: "N", array: oidNumericArr, io: "numeric_", modio: "numeric", align: "i", storage: "m", desc: "'numeric(precision, scale)' arbitrary precision number"},
