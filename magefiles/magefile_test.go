@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -208,8 +209,9 @@ func TestMageTestInstallsEngine(t *testing.T) {
 	requireMkdirAll(t, filepath.Dir(cache))
 	requireMkdirAll(t, a.destination)
 	requireMkdirAll(t, "bin")
-	requireWriteFile(t, cache, testZip(t, map[string]string{a.required: "expected engine"}), 0644)
-	script := fmt.Sprintf("#!/bin/sh\ngrep -qx 'expected engine' '%s' || exit 1\nprintf '%%s\\n' \"$*\" >> calls\n", filepath.Join(a.destination, a.required))
+	requireWriteFile(t, cache, testZip(t, map[string]string{a.required: "expected engine", engineHeader: "expected header"}), 0644)
+	script := fmt.Sprintf("#!/bin/sh\ngrep -qx 'expected engine' '%s' || exit 1\ngrep -qx 'expected header' '%s' || exit 1\nprintf '%%s\\n' \"$*\" >> calls\n",
+		filepath.Join(a.destination, a.required), filepath.Join(a.destination, engineHeader))
 	requireWriteFile(t, "bin/go", []byte(script), 0755)
 	t.Setenv("PATH", filepath.Join(root, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
 
@@ -397,35 +399,73 @@ func TestReplaceWebUICrossDevice(t *testing.T) {
 	}
 }
 
-func TestEngineArtifactPreservesHeader(t *testing.T) {
-	root := t.TempDir()
-	previous, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(root); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(previous) })
-	requireMkdirAll(t, "native")
-	requireWriteFile(t, "native/machEngine.h", []byte("tracked"), 0644)
-	data := testZip(t, map[string]string{"engine.a": "library", "machEngine.h": "release"})
+func TestEngineArtifactInstallsMatchingHeader(t *testing.T) {
+	t.Chdir(t.TempDir())
+	a := engineArtifact("1", runtime.GOOS, runtime.GOARCH)
+	requireMkdirAll(t, a.destination)
+	library := filepath.Join(a.destination, a.required)
+	header := filepath.Join(a.destination, engineHeader)
+	requireWriteFile(t, header, []byte("tracked"), 0644)
+	var requests atomic.Int32
+	var data atomic.Value
+	data.Store(testZip(t, map[string]string{a.required: "library", engineHeader: "release", "extra.txt": "extra"}))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write(data)
+		requests.Add(1)
+		_, _ = w.Write(data.Load().([]byte))
 	}))
 	defer server.Close()
-	a := releaseArtifact{version: "1", name: "engine.zip", url: server.URL, destination: "native", required: "engine.a"}
-	if err := installArtifact(a, false); err != nil {
-		t.Fatal(err)
-	}
-	assertFileContent(t, "native/engine.a", "library")
-	assertFileContent(t, "native/machEngine.h", "tracked")
+	a.url = server.URL
 
-	data = testZip(t, map[string]string{"../outside": "bad", "engine.a": "library"})
+	install := func(force bool, wantRequests int32, wantLibrary, wantHeader string) {
+		t.Helper()
+		if err := installArtifact(a, force); err != nil {
+			t.Fatal(err)
+		}
+		if got := requests.Load(); got != wantRequests {
+			t.Fatalf("requests = %d, want %d", got, wantRequests)
+		}
+		assertFileContent(t, library, wantLibrary)
+		assertFileContent(t, header, wantHeader)
+	}
+	install(false, 1, "library", "release")
+	if _, err := os.Stat(filepath.Join(a.destination, "extra.txt")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected archive entry in destination: %v", err)
+	}
+	requireWriteFile(t, header, []byte("stale header"), 0644)
+	install(false, 1, "library", "release")
+
+	data.Store(testZip(t, map[string]string{a.required: "refreshed library", engineHeader: "refreshed header"}))
+	install(true, 2, "refreshed library", "refreshed header")
+
+	data.Store(testZip(t, map[string]string{a.required: "unpaired library"}))
+	if err := installArtifact(a, true); err == nil || !strings.Contains(err.Error(), "archive missing "+engineHeader) {
+		t.Fatalf("expected missing header error, got %v", err)
+	}
+	data.Store(testZip(t, map[string]string{"../outside": "bad", a.required: "unsafe library", engineHeader: "unsafe header"}))
 	if err := installArtifact(a, true); err == nil {
 		t.Fatal("unsafe archive succeeded")
 	}
-	assertFileContent(t, "native/engine.a", "library")
+	assertFileContent(t, library, "refreshed library")
+	assertFileContent(t, header, "refreshed header")
+	install(false, 4, "refreshed library", "refreshed header")
+}
+
+func TestReplaceEngineRestoresHeaderOnLibraryFailure(t *testing.T) {
+	root := t.TempDir()
+	output, destination := filepath.Join(root, "output"), filepath.Join(root, "native")
+	library := "engine.a"
+	requireMkdirAll(t, output)
+	requireMkdirAll(t, filepath.Join(destination, library))
+	requireWriteFile(t, filepath.Join(output, library), []byte("new library"), 0644)
+	requireWriteFile(t, filepath.Join(output, engineHeader), []byte("new header"), 0644)
+	header := filepath.Join(destination, engineHeader)
+	requireWriteFile(t, header, []byte("old header"), 0644)
+
+	keepBackup, err := replaceEngine(output, destination, filepath.Join(root, "previous"), library)
+	if err == nil || keepBackup {
+		t.Fatalf("expected install failure with successful restore, got keepBackup=%v, err=%v", keepBackup, err)
+	}
+	assertFileContent(t, header, "old header")
 }
 
 func testZip(t *testing.T, entries map[string]string) []byte {
