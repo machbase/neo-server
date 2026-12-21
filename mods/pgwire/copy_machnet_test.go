@@ -84,8 +84,8 @@ func TestMachnetCopy(t *testing.T) {
 		tag, err := pc.CopyTo(ctx, &buf, "COPY (SELECT id, name, memo FROM copy_log WHERE id >= 20 ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER)")
 		require.NoError(t, err)
 		require.Equal(t, "COPY 2", tag.String())
-		// Machbase stores the empty string of row 21 as NULL.
-		require.Equal(t, "id,name,memo\n20,\"a,b\",\"multi\nline\"\n21,,\n", buf.String())
+		// The quoted empty memo of row 21 is preserved as an empty string, unlike the unquoted NULL name.
+		require.Equal(t, "id,name,memo\n20,\"a,b\",\"multi\nline\"\n21,,\"\"\n", buf.String())
 
 		buf.Reset()
 		tag, err = pc.CopyTo(ctx, &buf, "COPY (SELECT id, name, ts FROM copy_log WHERE id = 11) TO STDOUT")

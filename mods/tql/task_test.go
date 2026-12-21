@@ -1702,7 +1702,7 @@ func TestSql_show_others(t *testing.T) {
 		Script: `
 			SQL("select TIME, VALUE from tag_simple where name = :name limit :one, :one",
 				named("name", "tag1"),
-				named("one", 1))
+				named("one", "1"))
 			CSV( precision(3), header(true) )
 			`,
 		ExpectCSV: []string{

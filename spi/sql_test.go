@@ -2817,10 +2817,11 @@ func newAbortPoolFixture(t *testing.T) *sql.DB {
 // abortOnRawConn runs a statement on the raw driver connection with an expired
 // context. Going through the raw connection is deliberate: database/sql refuses
 // to hand out a connection for an already-expired context, so the abort would
-// never reach the wire otherwise. The callback returns nil so that the
-// connection is released to the pool through the normal path; that is what puts
-// the pool's validity check (Conn.IsValid) under test rather than the
-// driver.ErrBadConn shortcut.
+// reach the driver otherwise. With native cancellation the driver rejects the
+// expired context before sending anything, so the session stays synchronized.
+// The callback returns nil so that the connection is released to the pool
+// through the normal path; that is what puts the pool's validity check
+// (Conn.IsValid) under test rather than the driver.ErrBadConn shortcut.
 func abortOnRawConn(t *testing.T, conn *sql.Conn, query string) (abortErr error, validAfter bool) {
 	t.Helper()
 	expired, cancel := context.WithCancel(context.Background())
@@ -2862,7 +2863,7 @@ func TestPooledConnSurvivesSuccessfulStatement(t *testing.T) {
 	require.Equal(t, 1, db.Stats().OpenConnections)
 }
 
-func TestContextAbortedConnIsDiscardedFromPool(t *testing.T) {
+func TestContextAbortedConnStaysPooled(t *testing.T) {
 	db := newAbortPoolFixture(t)
 	require.Equal(t, 1, db.Stats().OpenConnections)
 
@@ -2870,11 +2871,14 @@ func TestContextAbortedConnIsDiscardedFromPool(t *testing.T) {
 	require.NoError(t, err)
 
 	abortErr, validAfter := abortOnRawConn(t, conn, "SELECT 1 FROM v$version")
-	require.Error(t, abortErr, "an expired context must abort the statement")
-	require.False(t, validAfter, "a context-aborted connection must not report itself valid")
+	require.ErrorIs(t, abortErr, context.Canceled, "an expired context must abort the statement")
+	require.True(t, validAfter, "a statement rejected before it reaches the wire must not break the connection")
 
+	var value int
+	require.NoError(t, conn.QueryRowContext(t.Context(), "SELECT 1 FROM v$version").Scan(&value))
+	require.Equal(t, 1, value)
 	require.NoError(t, conn.Close())
-	require.Equal(t, 0, db.Stats().OpenConnections, "the aborted connection must be discarded, not pooled")
+	require.Equal(t, 1, db.Stats().OpenConnections, "the still-synchronized connection must stay pooled")
 }
 
 func TestMachbaseJSONTypeOf(t *testing.T) {
@@ -2927,13 +2931,12 @@ func TestPoolRecoversAfterContextAbort(t *testing.T) {
 		conn, err := db.Conn(t.Context())
 		require.NoError(t, err)
 		abortErr, validAfter := abortOnRawConn(t, conn, "SELECT 1 FROM v$version")
-		require.Error(t, abortErr)
-		require.False(t, validAfter)
+		require.ErrorIs(t, abortErr, context.Canceled)
+		require.True(t, validAfter)
 		require.NoError(t, conn.Close())
 
-		// The single pooled connection was just discarded; the next statement
-		// must transparently open a fresh one and return correct results
-		// instead of reading a stale frame from the aborted connection.
+		// The single pooled connection is reused; the next statement must
+		// return correct results instead of reading a stale frame.
 		var value int
 		require.NoError(t, db.QueryRowContext(t.Context(), "SELECT 1 FROM v$version").Scan(&value))
 		require.Equal(t, 1, value)
@@ -2941,6 +2944,7 @@ func TestPoolRecoversAfterContextAbort(t *testing.T) {
 		var count int
 		require.NoError(t, db.QueryRowContext(t.Context(), "SELECT count(*) FROM v$version").Scan(&count))
 		require.Equal(t, 1, count)
+		require.Equal(t, 1, db.Stats().OpenConnections)
 	}
 }
 
@@ -2958,8 +2962,9 @@ func TestContextAbortDoesNotLeakToConcurrentConnections(t *testing.T) {
 
 	victim, err := db.Conn(t.Context())
 	require.NoError(t, err)
-	_, validAfter := abortOnRawConn(t, victim, "SELECT 1 FROM v$version")
-	require.False(t, validAfter)
+	abortErr, validAfter := abortOnRawConn(t, victim, "SELECT 1 FROM v$version")
+	require.ErrorIs(t, abortErr, context.Canceled)
+	require.True(t, validAfter)
 	require.NoError(t, victim.Close())
 
 	// Aborting one connection must not disturb another one that is already
@@ -2967,4 +2972,458 @@ func TestContextAbortDoesNotLeakToConcurrentConnections(t *testing.T) {
 	var value int
 	require.NoError(t, keep.QueryRowContext(t.Context(), "SELECT 1 FROM v$version").Scan(&value))
 	require.Equal(t, 1, value)
+}
+
+// TestCivilAndBooleanTypes covers the BOOLEAN, DATE and TIME column types
+// through database/sql binds and scans, the native appender and the spi
+// helpers that derive metadata from result columns or the table catalog.
+func TestCivilAndBooleanTypes(t *testing.T) {
+	ctx := t.Context()
+	dsn := fmt.Sprintf("server=127.0.0.1:%d;user=sys;password=manager", testServer.MachPort())
+	db, err := sql.Open("machbase", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	table := fmt.Sprintf("CIVIL_TYPES_%d", time.Now().UnixNano())
+	_, err = db.ExecContext(ctx, "CREATE TABLE "+table+" (ID INTEGER, B BOOLEAN, D DATE, T TIME, T3 TIME(3))")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(context.Background(), "DROP TABLE "+table)
+	})
+
+	insert := "INSERT INTO " + table + " VALUES(?, ?, ?, ?, ?)"
+	no := false
+	_, err = db.ExecContext(ctx, "INSERT INTO "+table+" VALUES(1, TRUE, DATE '2024-02-29', TIME '12:34:56', TIME '01:02:03.456')")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, insert, 2, &no, "2024-12-31", "23:59:59", "00:00:00.001")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, insert, 3, "true", "1970-01-01", "00:00", "00:00:00.5")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, insert, 4, nil, nil, nil, nil)
+	require.NoError(t, err)
+	// Noon keeps the date stable even if the session time zone differs from the local one.
+	_, err = db.ExecContext(ctx, insert, 5, (*bool)(nil), time.Date(2025, 6, 15, 12, 0, 0, 0, time.Local), nil, nil)
+	require.NoError(t, err)
+
+	t.Run("invalid binds", func(t *testing.T) {
+		_, err := db.ExecContext(ctx, insert, 9, nil, "2024-02-30", nil, nil)
+		require.ErrorContains(t, err, "invalid DATE value")
+		_, err = db.ExecContext(ctx, insert, 9, nil, nil, "24:00:00", nil)
+		require.ErrorContains(t, err, "invalid TIME value")
+		_, err = db.ExecContext(ctx, insert, 9, 2, nil, nil, nil)
+		require.Error(t, err)
+	})
+
+	app := &client.Appender{}
+	require.NoError(t, app.Connect(ctx, dsn, table))
+	require.NoError(t, app.Append(6, true, "2025-06-01", "10:11:12", "10:11:12.123"))
+	clock := time.Date(2025, 1, 1, 1, 2, 3, 456_000_000, time.UTC)
+	require.NoError(t, app.Append(7, false, time.Date(2025, 12, 31, 23, 58, 57, 0, time.UTC), clock, &clock))
+	require.NoError(t, app.Append(8, nil, nil, nil, nil))
+	require.Error(t, app.Append(9, true, "2024-13-01", nil, nil))
+	_, _, err = app.Close()
+	require.NoError(t, err)
+
+	t.Run("result metadata and values", func(t *testing.T) {
+		rows, err := db.QueryContext(ctx, "SELECT ID, B, D, T, T3 FROM "+table+" ORDER BY ID")
+		require.NoError(t, err)
+		defer rows.Close()
+		cols, err := rows.ColumnTypes()
+		require.NoError(t, err)
+		names, scans := []string{}, []string{}
+		for _, c := range cols {
+			names = append(names, c.DatabaseTypeName())
+			scans = append(scans, c.ScanType().String())
+		}
+		require.Equal(t, []string{"INTEGER", "BOOLEAN", "DATE", "TIME", "TIME"}, names)
+		require.Equal(t, []string{"int32", "bool", "string", "string", "string"}, scans)
+		require.Equal(t, []api.DataType{api.DataTypeInt32, api.DataTypeBoolean, api.DataTypeString, api.DataTypeString, api.DataTypeString},
+			spi.ColumnTypesToDataTypes(cols))
+
+		var got [][]any
+		for rows.Next() {
+			buffer := spi.MakeBuffer(cols)
+			require.NoError(t, rows.Scan(buffer...))
+			row := make([]any, len(buffer))
+			for i, v := range buffer {
+				row[i] = client.Unbox(v)
+			}
+			got = append(got, row)
+		}
+		require.NoError(t, rows.Err())
+		require.Equal(t, [][]any{
+			{int32(1), true, "2024-02-29", "12:34:56.000000000", "01:02:03.456"},
+			{int32(2), false, "2024-12-31", "23:59:59.000000000", "00:00:00.001"},
+			{int32(3), true, "1970-01-01", "00:00:00.000000000", "00:00:00.500"},
+			{int32(4), nil, nil, nil, nil},
+			{int32(5), nil, "2025-06-15", nil, nil},
+			{int32(6), true, "2025-06-01", "10:11:12.000000000", "10:11:12.123"},
+			{int32(7), false, "2025-12-31", "01:02:03.456000000", "01:02:03.456"},
+			{int32(8), nil, nil, nil, nil},
+		}, got)
+	})
+
+	t.Run("typed scans", func(t *testing.T) {
+		var b bool
+		var d, tm string
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT B, D, T FROM "+table+" WHERE ID = 1").Scan(&b, &d, &tm))
+		require.Equal(t, []any{true, "2024-02-29", "12:34:56.000000000"}, []any{b, d, tm})
+
+		var nb sql.NullBool
+		var nd, nt sql.NullString
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT B, D, T FROM "+table+" WHERE ID = 4").Scan(&nb, &nd, &nt))
+		require.False(t, nb.Valid)
+		require.False(t, nd.Valid)
+		require.False(t, nt.Valid)
+	})
+
+	t.Run("where binds", func(t *testing.T) {
+		ids := func(where string, args ...any) []int {
+			rows, err := db.QueryContext(ctx, "SELECT ID FROM "+table+" WHERE "+where+" ORDER BY ID", args...)
+			require.NoError(t, err)
+			defer rows.Close()
+			var out []int
+			for rows.Next() {
+				var id int
+				require.NoError(t, rows.Scan(&id))
+				out = append(out, id)
+			}
+			require.NoError(t, rows.Err())
+			return out
+		}
+		require.Equal(t, []int{1, 3, 6}, ids("B = ?", true))
+		require.Equal(t, []int{2, 7}, ids("B = ?", false))
+		require.Equal(t, []int{5, 6, 7}, ids("D >= ?", "2025-01-01"))
+		require.Equal(t, []int{3}, ids("T3 = ?", "00:00:00.500"))
+		require.Equal(t, []int{1}, ids("T = ?", "12:34:56"))
+		require.Equal(t, []int{4, 8}, ids("B IS NULL AND D IS NULL"))
+	})
+
+	t.Run("describe table", func(t *testing.T) {
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		desc, err := spi.DescribeTable(ctx, conn, table, false)
+		require.NoError(t, err)
+		require.Len(t, desc.Columns, 5)
+		type colInfo struct {
+			Type     string
+			DataType api.DataType
+			Width    int
+		}
+		var got []colInfo
+		for _, c := range desc.Columns[1:] {
+			got = append(got, colInfo{c.Type.String(), c.DataType, c.Width()})
+		}
+		require.Equal(t, []colInfo{
+			{"boolean", api.DataTypeBoolean, 5},
+			{"date", api.DataTypeString, 10},
+			{"time", api.DataTypeString, 18},
+			{"time", api.DataTypeString, 18},
+		}, got)
+	})
+
+	t.Run("nanosecond precision", func(t *testing.T) {
+		// Plain TIME keeps nanoseconds, which is the engine default precision.
+		// A bound time.Time is sent as DATETIME and converted with the session
+		// time zone, so use local wall-clock time to keep the result stable.
+		nanoClock := time.Date(2025, 1, 1, 23, 59, 59, 987_654_321, time.Local)
+		_, err := db.ExecContext(ctx, insert, 10, nil, nil, "12:34:56.123456789", "12:34:56.123456789")
+		require.NoError(t, err)
+		_, err = db.ExecContext(ctx, insert, 11, nil, nil, nanoClock, nil)
+		require.NoError(t, err)
+		// TIME(p) rounds to its scale; rounding past midnight is rejected.
+		_, err = db.ExecContext(ctx, insert, 14, nil, nil, nil, "12:34:56.4567")
+		require.NoError(t, err)
+		_, err = db.ExecContext(ctx, insert, 15, nil, nil, nil, "23:59:59.9995")
+		require.ErrorContains(t, err, "Invalid time range")
+		app := &client.Appender{}
+		require.NoError(t, app.Connect(ctx, dsn, table))
+		require.NoError(t, app.Append(12, nil, nil, time.Date(2025, 1, 1, 0, 0, 0, 1, time.UTC), nil))
+		require.NoError(t, app.Append(13, nil, nil, "00:00:00.000000999", nil))
+		_, _, err = app.Close()
+		require.NoError(t, err)
+
+		rows, err := db.QueryContext(ctx, "SELECT ID, T, T3 FROM "+table+" WHERE ID >= 10 ORDER BY ID")
+		require.NoError(t, err)
+		defer rows.Close()
+		var got [][]any
+		for rows.Next() {
+			var id int
+			var tm, t3 sql.NullString
+			require.NoError(t, rows.Scan(&id, &tm, &t3))
+			got = append(got, []any{id, client.Unbox(&tm), client.Unbox(&t3)})
+		}
+		require.NoError(t, rows.Err())
+		require.Equal(t, [][]any{
+			{10, "12:34:56.123456789", "12:34:56.123"},
+			{11, "23:59:59.987654321", nil},
+			{12, "00:00:00.000000001", nil},
+			{13, "00:00:00.000000999", nil},
+			{14, nil, "12:34:56.457"},
+		}, got)
+
+		var id int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT ID FROM "+table+" WHERE T = ?", "12:34:56.123456789").Scan(&id))
+		require.Equal(t, 10, id)
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT ID FROM "+table+" WHERE T = ?", "00:00:00.000000001").Scan(&id))
+		require.Equal(t, 12, id)
+	})
+}
+
+// TestLocalTimestampType covers TIMESTAMP WITHOUT TIME ZONE (LOCAL TIMESTAMP)
+// through database/sql binds and scans, the native appender and the spi
+// helpers that derive metadata from result columns or the table catalog.
+func TestLocalTimestampType(t *testing.T) {
+	ctx := t.Context()
+	dsn := fmt.Sprintf("server=127.0.0.1:%d;user=sys;password=manager", testServer.MachPort())
+	db, err := sql.Open("machbase", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	table := fmt.Sprintf("LOCAL_TS_%d", time.Now().UnixNano())
+	_, err = db.ExecContext(ctx, "CREATE TABLE "+table+
+		" (ID INTEGER, L TIMESTAMP WITHOUT TIME ZONE, L3 TIMESTAMP(3) WITHOUT TIME ZONE, L0 TIMESTAMP(0) WITHOUT TIME ZONE)")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(context.Background(), "DROP TABLE "+table)
+	})
+
+	insert := "INSERT INTO " + table + " VALUES(?, ?, ?, ?)"
+	_, err = db.ExecContext(ctx, "INSERT INTO "+table+" VALUES(1, '2024-02-29 12:34:56.123456789', '2024-02-29 12:34:56.123456789', '2024-02-29 12:34:56.987')")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, insert, 2, "0001-01-01 00:00:00.000000001", "2024-02-29T01:02:03.5", "9999-12-31T23:59:59")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, insert, 3, nil, nil, nil)
+	require.NoError(t, err)
+	// A date-only value means midnight of that day, as in PostgreSQL.
+	_, err = db.ExecContext(ctx, insert, 7, "2024-03-01", "2024-03-01", "2024-03-01")
+	require.NoError(t, err)
+
+	t.Run("invalid binds", func(t *testing.T) {
+		for _, bad := range []any{"2024-02-30", "2024-02-30 00:00:00", "2024-02-29 24:00:00", "2024-02-29 00:00:00+09:00", "2024-02-29 00:00:00.1234567890"} {
+			_, err := db.ExecContext(ctx, insert, 9, bad, nil, nil)
+			require.ErrorContains(t, err, "invalid TIMESTAMP WITHOUT TIME ZONE value", "value %v", bad)
+		}
+		// Rounding to the column scale must not overflow the maximum timestamp.
+		_, err := db.ExecContext(ctx, insert, 9, nil, nil, "9999-12-31 23:59:59.5")
+		require.ErrorContains(t, err, "Invalid time range")
+	})
+
+	app := &client.Appender{}
+	require.NoError(t, app.Connect(ctx, dsn, table))
+	require.NoError(t, app.Append(4, "9999-12-31 23:59:59.999999999", "2024-02-29 23:59:59.999", "2024-02-29 23:59:59"))
+	// A time.Time keeps the wall clock of its own location; no zone conversion happens.
+	wall := time.Date(2025, 1, 1, 1, 2, 3, 456_789_012, time.FixedZone("x", -5*3600))
+	require.NoError(t, app.Append(5, wall, &wall, wall))
+	require.NoError(t, app.Append(6, nil, nil, nil))
+	require.NoError(t, app.Append(8, "2024-12-31", "2024-12-31", "2024-12-31"))
+	require.ErrorContains(t, app.Append(9, "2024-13-01 00:00:00", nil, nil), "invalid TIMESTAMP WITHOUT TIME ZONE value")
+	_, _, err = app.Close()
+	require.NoError(t, err)
+
+	t.Run("result metadata and values", func(t *testing.T) {
+		rows, err := db.QueryContext(ctx, "SELECT ID, L, L3, L0 FROM "+table+" ORDER BY ID")
+		require.NoError(t, err)
+		defer rows.Close()
+		cols, err := rows.ColumnTypes()
+		require.NoError(t, err)
+		names, scans := []string{}, []string{}
+		for _, c := range cols {
+			names = append(names, c.DatabaseTypeName())
+			scans = append(scans, c.ScanType().String())
+		}
+		require.Equal(t, []string{"INTEGER", "TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE"}, names)
+		require.Equal(t, []string{"int32", "string", "string", "string"}, scans)
+		require.Equal(t, []api.DataType{api.DataTypeInt32, api.DataTypeString, api.DataTypeString, api.DataTypeString},
+			spi.ColumnTypesToDataTypes(cols))
+
+		var got [][]any
+		for rows.Next() {
+			buffer := spi.MakeBuffer(cols)
+			require.NoError(t, rows.Scan(buffer...))
+			row := make([]any, len(buffer))
+			for i, v := range buffer {
+				row[i] = client.Unbox(v)
+			}
+			got = append(got, row)
+		}
+		require.NoError(t, rows.Err())
+		// The engine rounds to the column scale and formats with exactly that many digits.
+		require.Equal(t, [][]any{
+			{int32(1), "2024-02-29 12:34:56.123456789", "2024-02-29 12:34:56.123", "2024-02-29 12:34:57"},
+			{int32(2), "0001-01-01 00:00:00.000000001", "2024-02-29 01:02:03.500", "9999-12-31 23:59:59"},
+			{int32(3), nil, nil, nil},
+			{int32(4), "9999-12-31 23:59:59.999999999", "2024-02-29 23:59:59.999", "2024-02-29 23:59:59"},
+			{int32(5), "2025-01-01 01:02:03.456789012", "2025-01-01 01:02:03.457", "2025-01-01 01:02:03"},
+			{int32(6), nil, nil, nil},
+			{int32(7), "2024-03-01 00:00:00.000000000", "2024-03-01 00:00:00.000", "2024-03-01 00:00:00"},
+			{int32(8), "2024-12-31 00:00:00.000000000", "2024-12-31 00:00:00.000", "2024-12-31 00:00:00"},
+		}, got)
+	})
+
+	t.Run("where binds", func(t *testing.T) {
+		ids := func(where string, args ...any) []int {
+			rows, err := db.QueryContext(ctx, "SELECT ID FROM "+table+" WHERE "+where+" ORDER BY ID", args...)
+			require.NoError(t, err)
+			defer rows.Close()
+			var out []int
+			for rows.Next() {
+				var id int
+				require.NoError(t, rows.Scan(&id))
+				out = append(out, id)
+			}
+			require.NoError(t, rows.Err())
+			return out
+		}
+		require.Equal(t, []int{1}, ids("L = ?", "2024-02-29 12:34:56.123456789"))
+		require.Equal(t, []int{5}, ids("L = ?", "2025-01-01T01:02:03.456789012"))
+		require.Equal(t, []int{1, 4, 5, 7, 8}, ids("L >= ?", "2024-01-01 00:00:00"))
+		require.Equal(t, []int{7}, ids("L = ?", "2024-03-01"))
+		require.Equal(t, []int{1, 7}, ids("L >= ? AND L < ?", "2024-02-29", "2024-12-31"))
+		require.Equal(t, []int{1, 2, 4}, ids("L3 BETWEEN ? AND ?", "2024-02-29 01:00:00", "2024-02-29 23:59:59.999"))
+		require.Equal(t, []int{3, 6}, ids("L IS NULL"))
+	})
+
+	t.Run("describe table", func(t *testing.T) {
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		desc, err := spi.DescribeTable(ctx, conn, table, false)
+		require.NoError(t, err)
+		require.Len(t, desc.Columns, 4)
+		for _, c := range desc.Columns[1:] {
+			require.Equal(t, api.ColumnTypeLocalTimestamp, c.Type, c.Name)
+			require.Equal(t, "timestamp without time zone", c.Type.String(), c.Name)
+			require.Equal(t, api.DataTypeString, c.DataType, c.Name)
+			require.Equal(t, 29, c.Width(), c.Name)
+		}
+	})
+}
+
+// TestCivilAndBooleanAppendWorkerAndWatcher covers the BOOLEAN, DATE and TIME
+// types and LOCAL TIMESTAMP through the shared AppendWorker (used by HTTP/MQTT writes) and the
+// table Watcher for both TAG and LOG tables.
+func TestCivilAndBooleanAppendWorkerAndWatcher(t *testing.T) {
+	ctx := t.Context()
+	pool, err := spi.DefaultPool()
+	require.NoError(t, err)
+	conn, err := pool.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	suffix := time.Now().UnixNano()
+	tagTable := fmt.Sprintf("CIVIL_TAG_%d", suffix)
+	logTable := fmt.Sprintf("CIVIL_LOG_%d", suffix)
+	_, err = conn.ExecContext(ctx, "CREATE TAG TABLE "+tagTable+
+		" (NAME VARCHAR(40) PRIMARY KEY, TIME DATETIME BASETIME, VALUE DOUBLE, B BOOLEAN, D DATE, T TIME(3), TN TIME, LT TIMESTAMP WITHOUT TIME ZONE)")
+	require.NoError(t, err)
+	_, err = conn.ExecContext(ctx, "CREATE LOG TABLE "+logTable+" (ID INTEGER, B BOOLEAN, D DATE, T TIME, LT TIMESTAMP(3) WITHOUT TIME ZONE)")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = conn.ExecContext(context.Background(), "DROP TABLE "+tagTable)
+		_, _ = conn.ExecContext(context.Background(), "DROP TABLE "+logTable)
+	})
+
+	ts := time.Date(2025, 6, 15, 12, 0, 0, 0, time.UTC)
+	clock := time.Date(2025, 1, 1, 7, 8, 9, 123_000_000, time.UTC)
+
+	t.Run("append worker", func(t *testing.T) {
+		spi.StartAppendWorkers()
+		defer spi.StopAppendWorkers()
+		aw, err := spi.GetAppendWorker(ctx, "", "", tagTable)
+		require.NoError(t, err)
+		require.Equal(t, []string{"NAME", "TIME", "VALUE", "B", "D", "T", "TN", "LT"}, aw.Columns().Names())
+		require.NoError(t, aw.Append("t1", ts, 1.0, true, "2024-02-29", "01:02:03.456", "01:02:03.123456789", "2024-02-29 01:02:03.123456789"))
+		require.NoError(t, aw.Append("t2", ts, 2.0, false, time.Date(2025, 12, 31, 12, 0, 0, 0, time.UTC), clock, clock.Add(456_789), clock))
+		require.NoError(t, aw.Append("t3", ts, 3.0, nil, nil, nil, nil, nil))
+		_, _, err = aw.Close()
+		require.NoError(t, err)
+		// Stopping the worker closes its appender, which flushes the rows.
+		spi.FlushAppendWorkers("", "", tagTable)
+
+		rows, err := conn.QueryContext(ctx, "SELECT NAME, B, D, T, TN, LT FROM "+tagTable+" WHERE NAME IN ('t1','t2','t3') ORDER BY NAME")
+		require.NoError(t, err)
+		defer rows.Close()
+		var got [][]any
+		for rows.Next() {
+			var name string
+			var b sql.NullBool
+			var d, tm, tn, lt sql.NullString
+			require.NoError(t, rows.Scan(&name, &b, &d, &tm, &tn, &lt))
+			got = append(got, []any{name, client.Unbox(&b), client.Unbox(&d), client.Unbox(&tm), client.Unbox(&tn), client.Unbox(&lt)})
+		}
+		require.NoError(t, rows.Err())
+		require.Equal(t, [][]any{
+			{"t1", true, "2024-02-29", "01:02:03.456", "01:02:03.123456789", "2024-02-29 01:02:03.123456789"},
+			{"t2", false, "2025-12-31", "07:08:09.123", "07:08:09.123456789", "2025-01-01 07:08:09.123000000"},
+			{"t3", nil, nil, nil, nil, nil},
+		}, got)
+	})
+
+	collect := func(t *testing.T, w *spi.Watcher, n int) []spi.WatchData {
+		var out []spi.WatchData
+		deadline := time.After(10 * time.Second)
+		for len(out) < n {
+			w.Execute()
+			select {
+			case v := <-w.C:
+				data, ok := v.(spi.WatchData)
+				require.True(t, ok, "unexpected watcher output %T: %v", v, v)
+				out = append(out, data)
+			case <-time.After(200 * time.Millisecond):
+			case <-deadline:
+				require.FailNow(t, "watcher timeout", "got %d of %d", len(out), n)
+			}
+		}
+		return out
+	}
+	connProvider := func() (*sql.Conn, error) { return pool.Conn(ctx) }
+
+	t.Run("tag watcher", func(t *testing.T) {
+		w, err := spi.NewWatcher(ctx, spi.WatcherConfig{
+			ConnProvider: connProvider,
+			Timeformat:   "ns",
+			Timezone:     time.UTC,
+			TableName:    tagTable,
+			TagNames:     []string{"t1", "t3"},
+			Parallelism:  1,
+		})
+		require.NoError(t, err)
+		defer w.Close()
+		got := map[string][]any{}
+		for _, d := range collect(t, w, 2) {
+			got[d["NAME"].(string)] = []any{d["B"], d["D"], d["T"], d["TN"], d["LT"]}
+		}
+		require.Equal(t, map[string][]any{
+			"t1": {true, "2024-02-29", "01:02:03.456", "01:02:03.123456789", "2024-02-29 01:02:03.123456789"},
+			"t3": {nil, nil, nil, nil, nil},
+		}, got)
+	})
+
+	t.Run("log watcher", func(t *testing.T) {
+		_, err := conn.ExecContext(ctx, "INSERT INTO "+logTable+" VALUES(0, NULL, NULL, NULL, NULL)")
+		require.NoError(t, err)
+		w, err := spi.NewWatcher(ctx, spi.WatcherConfig{
+			ConnProvider: connProvider,
+			Timeformat:   "ns",
+			Timezone:     time.UTC,
+			TableName:    logTable,
+			MaxRowNum:    10,
+		})
+		require.NoError(t, err)
+		defer w.Close()
+		// The first execution only records the latest arrival time.
+		w.Execute()
+		time.Sleep(300 * time.Millisecond)
+		_, err = conn.ExecContext(ctx, "INSERT INTO "+logTable+" VALUES(?, ?, ?, ?, ?)", 1, true, "2024-02-29", "23:59:59.123456789", "2024-02-29 23:59:59.123456789")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "INSERT INTO "+logTable+" VALUES(?, ?, ?, ?, ?)", 2, nil, nil, nil, nil)
+		require.NoError(t, err)
+		got := collect(t, w, 2)
+		require.Equal(t, []spi.WatchData{
+			{"ID": int32(1), "B": true, "D": "2024-02-29", "T": "23:59:59.123456789", "LT": "2024-02-29 23:59:59.123"},
+			{"ID": int32(2), "B": nil, "D": nil, "T": nil, "LT": nil},
+		}, got)
+	})
 }

@@ -339,6 +339,11 @@ func ColumnTypesToDataTypes(columnTypes []*sql.ColumnType) []api.DataType {
 			dataTypes[i] = api.DataTypeString
 		case "DATETIME":
 			dataTypes[i] = api.DataTypeDatetime
+		case "BOOLEAN":
+			dataTypes[i] = api.DataTypeBoolean
+		case "DATE", "TIME", "TIMESTAMP WITHOUT TIME ZONE":
+			// Civil DATE, TIME and LOCAL TIMESTAMP values are carried as strings without a time zone.
+			dataTypes[i] = api.DataTypeString
 		case "BINARY":
 			dataTypes[i] = api.DataTypeBinary
 		case "JSON":
@@ -427,6 +432,12 @@ func MakeBuffer(columnTypes []*sql.ColumnType) []interface{} {
 				buffer[i] = new(sql.NullFloat64)
 			} else {
 				buffer[i] = new(float64)
+			}
+		case "bool":
+			if nullable, _ := colType.Nullable(); nullable {
+				buffer[i] = new(sql.NullBool)
+			} else {
+				buffer[i] = new(bool)
 			}
 		case "time.Time":
 			if nullable, _ := colType.Nullable(); nullable {

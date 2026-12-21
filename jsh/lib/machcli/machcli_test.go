@@ -346,6 +346,268 @@ func TestDatabase(t *testing.T) {
 	}.RunTest(t)
 }
 
+func TestCivilAndBooleanTypes(t *testing.T) {
+	vars := map[string]any{
+		"conf": map[string]any{
+			"host":     "127.0.0.1",
+			"port":     machcliTestServer.MachPort(),
+			"user":     "sys",
+			"password": "manager",
+		},
+	}
+	test_engine.TestCase{
+		Name: "mach_civil_boolean_types",
+		Vars: vars,
+		Script: `
+			const {Client, stringColumnType, columnWidth} = require('machcli');
+			const conf = require("process").env.get("conf");
+			const db = new Client(conf);
+			const conn = db.connect();
+			function show(label, fn) {
+				try {
+					console.println(label, JSON.stringify(fn()));
+				} catch (err) {
+					console.println(label, "ERR", err.message);
+				}
+			}
+			function select(where, ...args) {
+				const out = [];
+				const rows = conn.query("SELECT id, b, d, t, t3 FROM civil_t " + where + " ORDER BY id", ...args);
+				try {
+					for (const r of rows) {
+						out.push([r.id, r.b, r.d, r.t, r.t3]);
+					}
+				} finally {
+					rows.close();
+				}
+				return out;
+			}
+			try {
+				conn.exec("CREATE TABLE civil_t(id INTEGER, b BOOLEAN, d DATE, t TIME, t3 TIME(3))");
+
+				const meta = conn.query("SELECT NAME, TYPE, LENGTH FROM M$SYS_COLUMNS WHERE TABLE_ID = (SELECT ID FROM M$SYS_TABLES WHERE NAME = 'CIVIL_T') AND NAME IN ('B', 'D', 'T') ORDER BY ID");
+				for (const c of meta) {
+					console.println("column", c.NAME, stringColumnType(c.TYPE), columnWidth(c.TYPE, c.LENGTH));
+				}
+				meta.close();
+
+				conn.exec("INSERT INTO civil_t VALUES(1, TRUE, DATE '2024-02-29', TIME '12:34:56', TIME '01:02:03.456')");
+				conn.exec("INSERT INTO civil_t VALUES(?, ?, ?, ?, ?)", 2, false, "2024-12-31", "23:59:59", "00:00:00.001");
+				conn.exec("INSERT INTO civil_t VALUES(?, ?, ?, ?, ?)", 3, "true", "1970-01-01", "00:00:00", "00:00:00.5");
+				conn.exec("INSERT INTO civil_t VALUES(?, ?, ?, ?, ?)", 4, null, null, null, null);
+				// Noon keeps the date stable when the session and process time zones differ.
+				conn.exec("INSERT INTO civil_t(id, d) VALUES(?, ?)", 5, new Date(2025, 5, 15, 12, 0, 0));
+
+				const app = conn.append("civil_t");
+				app.append(6, true, "2025-06-01", "10:11:12", "10:11:12.123");
+				app.append(7, false, new Date(2025, 11, 31, 23, 58, 57), new Date(2025, 0, 1, 1, 2, 3, 456), new Date(2025, 0, 1, 1, 2, 3, 456));
+				app.append(8, null, null, null, null);
+				app.close();
+
+				show("all", () => select(""));
+				show("types", () => {
+					const row = conn.queryRow("SELECT b, d, t FROM civil_t WHERE id = 1");
+					return [typeof row.b, typeof row.d, typeof row.t];
+				});
+				show("where bool", () => select("WHERE b = ?", true));
+				show("where date", () => select("WHERE d >= ?", "2025-01-01"));
+				show("where time", () => select("WHERE t3 = ?", "00:00:00.500"));
+				show("is null", () => select("WHERE b IS NULL AND d IS NULL"));
+				show("bad date", () => conn.exec("INSERT INTO civil_t(id, d) VALUES(?, ?)", 9, "2024-02-30"));
+				show("bad time", () => conn.exec("INSERT INTO civil_t(id, t) VALUES(?, ?)", 9, "24:00:00"));
+				show("bad bool", () => conn.exec("INSERT INTO civil_t(id, b) VALUES(?, ?)", 9, 2));
+				show("bad append", () => {
+					const bad = conn.append("civil_t");
+					try {
+						bad.append(9, true, "2024-13-01", null, null);
+					} finally {
+						bad.close();
+					}
+				});
+				show("count", () => conn.queryRow("SELECT COUNT(*) AS c FROM civil_t").c);
+			} finally {
+				conn.exec("DROP TABLE civil_t");
+				conn.close();
+				db.close();
+			}
+		`,
+		Output: []string{
+			"column B boolean 5",
+			"column D date 10",
+			"column T time 18",
+			`all [[1,true,"2024-02-29","12:34:56.000000000","01:02:03.456"],` +
+				`[2,false,"2024-12-31","23:59:59.000000000","00:00:00.001"],` +
+				`[3,true,"1970-01-01","00:00:00.000000000","00:00:00.500"],` +
+				`[4,null,null,null,null],` +
+				`[5,null,"2025-06-15",null,null],` +
+				`[6,true,"2025-06-01","10:11:12.000000000","10:11:12.123"],` +
+				`[7,false,"2025-12-31","01:02:03.456000000","01:02:03.456"],` +
+				`[8,null,null,null,null]]`,
+			`types ["boolean","string","string"]`,
+			`where bool [[1,true,"2024-02-29","12:34:56.000000000","01:02:03.456"],` +
+				`[3,true,"1970-01-01","00:00:00.000000000","00:00:00.500"],` +
+				`[6,true,"2025-06-01","10:11:12.000000000","10:11:12.123"]]`,
+			`where date [[5,null,"2025-06-15",null,null],` +
+				`[6,true,"2025-06-01","10:11:12.000000000","10:11:12.123"],` +
+				`[7,false,"2025-12-31","01:02:03.456000000","01:02:03.456"]]`,
+			`where time [[3,true,"1970-01-01","00:00:00.000000000","00:00:00.500"]]`,
+			`is null [[4,null,null,null,null],[8,null,null,null,null]]`,
+			"bad date ERR MACHCLI bind 1: invalid DATE value, bind 1: invalid DATE value",
+			"bad time ERR MACHCLI bind 1: invalid TIME value, bind 1: invalid TIME value",
+			"bad bool ERR MACHCLI-ERR-2233, Error occurred at column (1): (Type conversion error: error occurred while comparing the values of type (INT64) and type (BOOLEAN).)",
+			"bad append ERR MACHCLI append column D: invalid DATE value, append column D: invalid DATE value",
+			"count 8",
+		},
+	}.RunTest(t)
+}
+
+func TestLocalTimestampType(t *testing.T) {
+	vars := map[string]any{
+		"conf": map[string]any{
+			"host":     "127.0.0.1",
+			"port":     machcliTestServer.MachPort(),
+			"user":     "sys",
+			"password": "manager",
+		},
+	}
+	test_engine.TestCase{
+		Name: "mach_local_timestamp_type",
+		Vars: vars,
+		Script: `
+			const {Client, stringColumnType, columnWidth} = require('machcli');
+			const conf = require("process").env.get("conf");
+			const db = new Client(conf);
+			const conn = db.connect();
+			function show(label, fn) {
+				try {
+					console.println(label, JSON.stringify(fn()));
+				} catch (err) {
+					console.println(label, "ERR", err.message);
+				}
+			}
+			function select(where, ...args) {
+				const out = [];
+				const rows = conn.query("SELECT id, l, l3 FROM local_ts_t " + where + " ORDER BY id", ...args);
+				try {
+					for (const r of rows) {
+						out.push([r.id, r.l, r.l3]);
+					}
+				} finally {
+					rows.close();
+				}
+				return out;
+			}
+			try {
+				conn.exec("CREATE TABLE local_ts_t(id INTEGER, l TIMESTAMP WITHOUT TIME ZONE, l3 TIMESTAMP(3) WITHOUT TIME ZONE)");
+
+				const meta = conn.query("SELECT NAME, TYPE, LENGTH FROM M$SYS_COLUMNS WHERE TABLE_ID = (SELECT ID FROM M$SYS_TABLES WHERE NAME = 'LOCAL_TS_T') AND NAME IN ('L', 'L3') ORDER BY ID");
+				for (const c of meta) {
+					console.println("column", c.NAME, stringColumnType(c.TYPE), columnWidth(c.TYPE, c.LENGTH));
+				}
+				meta.close();
+
+				conn.exec("INSERT INTO local_ts_t VALUES(1, '2024-02-29 12:34:56.123456789', '2024-02-29 12:34:56.4567')");
+				conn.exec("INSERT INTO local_ts_t VALUES(?, ?, ?)", 2, "2024-02-29T01:02:03.5", "2024-02-29T01:02:03.5");
+				conn.exec("INSERT INTO local_ts_t VALUES(?, ?, ?)", 3, null, null);
+
+				const app = conn.append("local_ts_t");
+				app.append(4, "9999-12-31 23:59:59.999999999", "2024-02-29 23:59:59.999");
+				// A JS Date is appended with its local wall clock.
+				app.append(5, new Date(2025, 0, 1, 1, 2, 3, 456), new Date(2025, 0, 1, 1, 2, 3, 456));
+				app.append(6, null, null);
+				app.close();
+
+				show("all", () => select(""));
+				show("types", () => {
+					const row = conn.queryRow("SELECT l, l3 FROM local_ts_t WHERE id = 1");
+					return [typeof row.l, typeof row.l3];
+				});
+				show("where", () => select("WHERE l >= ? AND l < ?", "2024-02-29 01:02:03.5", "2025-01-01 00:00:00"));
+				show("is null", () => select("WHERE l IS NULL"));
+				show("bad bind", () => conn.exec("INSERT INTO local_ts_t(id, l) VALUES(?, ?)", 9, "2024-02-30 00:00:00"));
+				show("bad append", () => {
+					const bad = conn.append("local_ts_t");
+					try {
+						bad.append(9, "2024-02-29 24:00:00", null);
+					} finally {
+						bad.close();
+					}
+				});
+				show("count", () => conn.queryRow("SELECT COUNT(*) AS c FROM local_ts_t").c);
+			} finally {
+				conn.exec("DROP TABLE local_ts_t");
+				conn.close();
+				db.close();
+			}
+		`,
+		Output: []string{
+			"column L timestamp without time zone 29",
+			"column L3 timestamp without time zone 29",
+			`all [[1,"2024-02-29 12:34:56.123456789","2024-02-29 12:34:56.457"],` +
+				`[2,"2024-02-29 01:02:03.500000000","2024-02-29 01:02:03.500"],` +
+				`[3,null,null],` +
+				`[4,"9999-12-31 23:59:59.999999999","2024-02-29 23:59:59.999"],` +
+				`[5,"2025-01-01 01:02:03.456000000","2025-01-01 01:02:03.456"],` +
+				`[6,null,null]]`,
+			`types ["string","string"]`,
+			`where [[1,"2024-02-29 12:34:56.123456789","2024-02-29 12:34:56.457"],` +
+				`[2,"2024-02-29 01:02:03.500000000","2024-02-29 01:02:03.500"]]`,
+			`is null [[3,null,null],[6,null,null]]`,
+			"bad bind ERR MACHCLI bind 1: invalid TIMESTAMP WITHOUT TIME ZONE value, bind 1: invalid TIMESTAMP WITHOUT TIME ZONE value",
+			"bad append ERR MACHCLI append column L: invalid TIMESTAMP WITHOUT TIME ZONE value, append column L: invalid TIMESTAMP WITHOUT TIME ZONE value",
+			"count 6",
+		},
+	}.RunTest(t)
+}
+
+// A conversion failure during iteration must be thrown instead of ending the
+// for-of loop as if the result set were exhausted.
+func TestRowsIterationSurfacesError(t *testing.T) {
+	vars := map[string]any{
+		"conf": map[string]any{
+			"host":     "127.0.0.1",
+			"port":     machcliTestServer.MachPort(),
+			"user":     "sys",
+			"password": "manager",
+		},
+	}
+	test_engine.TestCase{
+		Name: "mach_rows_iteration_error",
+		Vars: vars,
+		Script: `
+			const {Client} = require('machcli');
+			const conf = require("process").env.get("conf");
+			const db = new Client(conf);
+			const conn = db.connect();
+			let count = 0;
+			try {
+				conn.exec("CREATE TABLE iter_err(id INTEGER, v VARCHAR(10))");
+				for (let i = 1; i <= 3000; i++) {
+					conn.exec("INSERT INTO iter_err VALUES(?, ?)", i, i < 3000 ? String(i) : "x");
+				}
+				const rows = conn.query("SELECT TO_NUMBER(v) AS n FROM iter_err");
+				try {
+					for (const r of rows) {
+						count++;
+					}
+					console.println("no error, rows:", count);
+				} finally {
+					rows.close();
+				}
+			} catch (err) {
+				console.println("error thrown after rows:", count > 0, err.message.includes("2145"));
+			} finally {
+				conn.exec("DROP TABLE iter_err");
+				conn.close();
+				db.close();
+			}
+		`,
+		Output: []string{
+			"error thrown after rows: true true",
+		},
+	}.RunTest(t)
+}
+
 func TestQueryRowUnsupportedTarget(t *testing.T) {
 	_, err := machcli.QueryRow(context.Background(), 42, "SELECT 1")
 	require.Error(t, err)
