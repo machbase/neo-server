@@ -2,11 +2,11 @@ package pgwire
 
 // COPY FROM STDIN and COPY TO STDOUT.
 //
-// COPY FROM STDIN writes rows with the Machbase append protocol on a
-// separate connection of the session user, because Machbase closes the
-// connection when the server rejects appended data. The rows are not part of
-// the session transaction. COPY TO STDOUT runs a SELECT on the session
-// connection and streams the rows in CopyData messages.
+// COPY FROM STDIN writes rows with the Machbase append protocol on the
+// session connection, which stays usable after the server rejects appended
+// data. The rows are not part of the session transaction.
+// COPY TO STDOUT runs a SELECT on the session connection and streams the rows
+// in CopyData messages.
 
 import (
 	"bytes"
@@ -452,16 +452,11 @@ func (s *session) copyFrom(cs *copyStmt) (string, *pgError) {
 			names[i] = strings.ToUpper(c.Name)
 		}
 	}
-	db, err := s.srv.cfg.Connector(ctx, s.dbUser, s.password)
+	app, err := s.db.Append(ctx, cs.appendTable, names)
 	if err != nil {
 		return "", toPgError(err)
 	}
-	defer db.Close()
-	app, err := db.Append(ctx, cs.appendTable, names)
-	if err != nil {
-		return "", toPgError(err)
-	}
-	in := newCopyIn(s, cs, cols, app, db)
+	in := newCopyIn(s, cs, cols, app, s.db)
 	defer in.close()
 
 	formats := make([]uint16, len(cols))
@@ -482,7 +477,7 @@ func (s *session) copyFrom(cs *copyStmt) (string, *pgError) {
 		if s.armReadDeadline() {
 			return "", newFatal(codeAdminShutdown, "terminating connection due to administrator command")
 		}
-		msg, err := s.be.Receive()
+		msg, err := s.receiveFrontend()
 		if err != nil {
 			var tooLong *pgproto3.ExceededMaxBodyLenErr
 			if errors.As(err, &tooLong) {

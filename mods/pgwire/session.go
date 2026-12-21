@@ -66,12 +66,14 @@ type session struct {
 	// the TLS upgrade, so Server.Stop may use it from another goroutine.
 	rawConn net.Conn
 
-	// password is kept to open the control connection that cancels a
-	// running statement (CancelRequest). sid is the Machbase session id.
-	password string
-	sid      uint64
-	execMu   sync.Mutex
-	running  bool
+	cancelMode cancelMode
+	activeSeq  atomic.Uint64
+	cancelRows atomic.Bool
+	incoming   chan frontendPacket
+	readerStop chan struct{}
+	readerDone chan struct{}
+	execMu     sync.Mutex
+	running    bool
 	// stmtTimer cancels the running statement when statement_timeout
 	// expires; timedOut tells the error report that it did.
 	stmtTimer *time.Timer
@@ -174,6 +176,11 @@ func (s *session) run() {
 		if r := recover(); r != nil {
 			s.srv.log.Errorf("session panic: %v", r)
 		}
+		if s.readerStop != nil {
+			close(s.readerStop)
+			s.shutdown()
+			<-s.readerDone
+		}
 		if s.db != nil {
 			s.closePortals(true, false)
 			s.closeStatements(true)
@@ -196,6 +203,10 @@ func (s *session) run() {
 	}
 	s.conn.SetDeadline(time.Time{})
 	s.waitingQuery = true
+	s.incoming = make(chan frontendPacket, 8)
+	s.readerStop = make(chan struct{})
+	s.readerDone = make(chan struct{})
+	go s.readFrontend()
 	if err := s.serve(); err != nil {
 		s.logIOError("session", err)
 	}
@@ -356,13 +367,22 @@ func (s *session) startup() (bool, error) {
 	pid, secret := newCancelKey()
 	s.srv.mu.Lock()
 	s.pid, s.secret = pid, secret
-	s.password, s.sid = pw.Password, db.SessionID()
+	if supportsNativeCancel(db) {
+		s.cancelMode = cancelNative
+	}
+	pw.Password = ""
 	s.srv.mu.Unlock()
+	if s.cancelMode == cancelUnsupported && s.params.statementTimeout > 0 {
+		return false, s.fatal(newFatal(codeFeatureNotSupported, "statement_timeout requires query cancellation"))
+	}
 	s.authed = true
 	s.started = time.Now()
 	s.srv.stats.sessions.Add(1)
 	s.srv.stats.active.Add(1)
 	s.be.Send(&pgproto3.AuthenticationOk{})
+	if s.cancelMode == cancelUnsupported {
+		s.sendNotice(codeFeatureNotSupported, "server does not support query cancellation or statement_timeout")
+	}
 	for _, name := range reportedParams {
 		v, _ := s.paramValue(name)
 		s.be.Send(&pgproto3.ParameterStatus{Name: name, Value: v})
@@ -585,7 +605,7 @@ func (s *session) serve() error {
 		if s.armReadDeadline() {
 			return s.fatal(newFatal(codeAdminShutdown, "terminating connection due to administrator command"))
 		}
-		msg, err := s.be.Receive()
+		msg, err := s.receiveFrontend()
 		if err != nil {
 			var tooLong *pgproto3.ExceededMaxBodyLenErr
 			if errors.As(err, &tooLong) {
@@ -990,6 +1010,11 @@ func (s *session) setParam(name, value string) *pgError {
 	if strings.EqualFold(name, "search_path") {
 		return s.setSearchPath(value)
 	}
+	if s.cancelMode == cancelUnsupported && strings.EqualFold(name, "statement_timeout") {
+		if d, err := parsePgDuration(value); err == nil && d > 0 {
+			return newError(codeFeatureNotSupported, "statement_timeout requires query cancellation")
+		}
+	}
 	reported, err := s.params.setParam(name, value)
 	if err != nil {
 		return toPgError(err)
@@ -1121,6 +1146,12 @@ func (s *session) setRunning(v bool) {
 	defer s.execMu.Unlock()
 	s.running = v
 	s.stmtSeq++
+	if v {
+		s.cancelRows.Store(false)
+		s.activeSeq.Store(s.stmtSeq)
+	} else {
+		s.activeSeq.Store(0)
+	}
 	if s.stmtTimer != nil {
 		s.stmtTimer.Stop()
 		s.stmtTimer = nil
@@ -1152,11 +1183,13 @@ func (s *session) runCancels(ctl *control) {
 	}
 }
 
-// cancelRunning cancels the statement that the session is running, if any,
-// with ALTER SYSTEM CANCEL SESSION on a short-lived connection of the same
-// user. execMu is held so that the cancel cannot hit a later statement.
-func (s *session) cancelRunning() {
+// Match the execution observed before scheduling the cancel goroutine.
+func (s *session) cancelGeneration(seq uint64) {
 	s.execMu.Lock()
+	if seq == 0 || seq != s.stmtSeq {
+		s.execMu.Unlock()
+		return
+	}
 	defer s.execMu.Unlock()
 	s.cancelLocked()
 }
@@ -1169,24 +1202,16 @@ func (s *session) cancelLocked() {
 		s.copyCanceled.Store(true)
 		return
 	}
-	if s.sid == 0 {
+	if s.cancelMode == cancelUnsupported {
+		s.srv.log.Debugf("session %d: query cancellation unavailable", s.pid)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cancelTimeout)
 	defer cancel()
-	db, err := s.srv.cfg.Connector(ctx, s.dbUser, s.password)
-	if err != nil {
-		s.srv.log.Warnf("session %d: cancel connection failed: %v", s.pid, err)
-		return
+	s.cancelRows.Store(true)
+	if err := s.db.(QueryCanceler).Cancel(ctx); err != nil {
+		s.srv.log.Warnf("session %d: native cancel failed: %v", s.pid, err)
 	}
-	defer db.Close()
-	res, err := db.Exec(ctx, "ALTER SYSTEM CANCEL SESSION "+strconv.FormatUint(s.sid, 10))
-	if err != nil {
-		s.srv.log.Debugf("session %d: cancel failed: %v", s.pid, err)
-		return
-	}
-	res.Close()
-	s.srv.log.Debugf("session %d: cancel requested for Machbase session %d", s.pid, s.sid)
 }
 
 // deadlineWriter sets a write deadline before each write to the client.
