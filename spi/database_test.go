@@ -12,12 +12,54 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	client "github.com/machbase/neo-client/v2"
 	"github.com/machbase/neo-client/v2/api"
 	"github.com/stretchr/testify/require"
 )
+
+func TestPingDefaultPool(t *testing.T) {
+	t.Run("recovers from a bad connection", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			attempts := 0
+			err := pingDefaultPool(ctx, func(context.Context) error {
+				attempts++
+				if attempts < 3 {
+					return driver.ErrBadConn
+				}
+				return nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, 3, attempts)
+		})
+	})
+	t.Run("does not retry a permanent error", func(t *testing.T) {
+		permanent := errors.New("authentication failed")
+		attempts := 0
+		err := pingDefaultPool(t.Context(), func(context.Context) error {
+			attempts++
+			return permanent
+		})
+		require.ErrorIs(t, err, permanent)
+		require.Equal(t, 1, attempts)
+	})
+	t.Run("stops retrying at the deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			err := pingDefaultPool(ctx, func(ctx context.Context) error {
+				require.NoError(t, ctx.Err())
+				return driver.ErrBadConn
+			})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorIs(t, err, driver.ErrBadConn)
+		})
+	})
+}
 
 type poolStubDatabase struct {
 	connectCount int

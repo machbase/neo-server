@@ -8,6 +8,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -76,10 +77,18 @@ func DefaultPool() (*sql.DB, error) {
 			defaultPoolErr = errors.New("default key is not configured")
 			return
 		}
-		defaultPoolDB, defaultPoolErr = sql.Open("machbase", DefaultDSN(nil))
-		if defaultPoolErr == nil {
-			defaultPoolErr = defaultPoolDB.Ping()
+		pool, err := sql.Open("machbase", DefaultDSN(nil))
+		if err != nil {
+			defaultPoolErr = fmt.Errorf("open Machbase pool: %w", err)
+			return
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := pingDefaultPool(ctx, pool.PingContext); err != nil {
+			defaultPoolErr = errors.Join(fmt.Errorf("ping Machbase pool: %w", err), pool.Close())
+			return
+		}
+		defaultPoolDB = pool
 	})
 	if defaultPoolErr != nil {
 		return nil, defaultPoolErr
@@ -88,6 +97,26 @@ func DefaultPool() (*sql.DB, error) {
 		return nil, errors.New("default pool is not initialized")
 	}
 	return defaultPoolDB, nil
+}
+
+func pingDefaultPool(ctx context.Context, ping func(context.Context) error) error {
+	for {
+		err := ping(ctx)
+		if !errors.Is(err, driver.ErrBadConn) {
+			return err
+		}
+		// database/sql retries acquiring a connection, but not a failed driver Ping.
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Join(ctx.Err(), err)
+		case <-timer.C:
+			if ctx.Err() != nil {
+				return errors.Join(ctx.Err(), err)
+			}
+		}
+	}
 }
 
 func CleanUp() {

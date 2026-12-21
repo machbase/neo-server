@@ -6254,9 +6254,11 @@ func TestHTTPLifecycleImmediateConcurrentStop(t *testing.T) {
 	lifecycleTestMetrics(t)
 	svr, err := NewHttp(WithHttpListenAddress("tcp://127.0.0.1:0"))
 	require.NoError(t, err)
+	t.Cleanup(svr.Stop)
 	for range 20 {
 		require.NoError(t, svr.Start())
-		address := svr.listeners[0].Addr().String()
+		listener, ok := svr.listeners[0].(*net.TCPListener)
+		require.True(t, ok)
 		var wg sync.WaitGroup
 		for range 4 {
 			wg.Add(1)
@@ -6264,9 +6266,8 @@ func TestHTTPLifecycleImmediateConcurrentStop(t *testing.T) {
 		}
 
 		wg.Wait()
-		listener, err := net.Listen("tcp", address)
-		require.NoError(t, err)
-		require.NoError(t, listener.Close())
+		// Check the original listener; another socket can claim the released port.
+		require.ErrorIs(t, listener.SetDeadline(time.Now()), net.ErrClosed)
 	}
 }
 

@@ -520,7 +520,7 @@ func (s *Server) startMachbaseSvr() error {
 	spi.SetDefaultKey(defaultUser, defaultKey)
 	pool, err := spi.DefaultPool()
 	if err != nil {
-		return fmt.Errorf("default pool, %s", err.Error())
+		return fmt.Errorf("default pool at 127.0.0.1:%d: %w", s.Machbase.PORT_NO, err)
 	}
 	pool.SetMaxOpenConns(s.Config.MaxOpenConn)
 	pool.SetMaxIdleConns(s.Config.MaxIdleConn)
@@ -533,12 +533,14 @@ func (s *Server) startMachbaseSvr() error {
 	})
 
 	// migrate old ssh keys if exists
-	sqlConn, err := pool.Conn(context.Background())
+	migrateCtx, cancelMigration := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelMigration()
+	sqlConn, err := pool.Conn(migrateCtx)
 	if err != nil {
 		return fmt.Errorf("get sql connection, %s", err.Error())
 	}
 	defer sqlConn.Close()
-	if err := s.migrateAuthorizedSshKeys(ctx, sqlConn, "sys"); err != nil {
+	if err := s.migrateAuthorizedSshKeys(migrateCtx, sqlConn, "sys"); err != nil {
 		return err
 	}
 	return nil
@@ -597,7 +599,7 @@ func (s *Server) startMachbaseCli() error {
 	spi.SetDefaultKey(user, defaultKey)
 	pool, err := spi.DefaultPool()
 	if err != nil {
-		return fmt.Errorf("default pool, %s", err.Error())
+		return fmt.Errorf("default pool at %s: %w", net.JoinHostPort(host, strconv.Itoa(port)), err)
 	}
 	pool.SetMaxOpenConns(s.Config.MaxOpenConn)
 	pool.SetMaxIdleConns(s.Config.MaxIdleConn)

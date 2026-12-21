@@ -116,6 +116,13 @@ locally modified embedded UI files; use the server's `--ui` option to test a
 local web build instead. If replacing the UI fails and its backup cannot be
 restored, the error reports where the previous UI was retained.
 
+For integration tests that start Neo with `serve -d`, pass `--mach-port`
+with the same native port the test client uses, and pass `--bootlog` with a
+writable log path. The default SQL pool is checked before the daemon reports
+readiness. Neo briefly retries bad connections during that check, but startup
+still fails if the pool is unavailable. On failure, compare the boot log
+with `trc/machbase.trc` under the configured data directory.
+
 ## Web User Interface
 
 - SQL
