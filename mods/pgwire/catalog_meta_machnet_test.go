@@ -116,7 +116,7 @@ func TestMachnetMetadata(t *testing.T) {
 		r := jdbc(t, "jdbc_columns", "pgmeta_tag", "%")
 		require.Equal(t, []string{"name", "time", "value"}, r.col("attname"))
 		require.Equal(t, []string{"1043", "1184", "701"}, r.col("atttypid"))
-		require.Equal(t, []string{"t", "f", "f"}, r.col("attnotnull"))
+		require.Equal(t, []string{"t", "t", "t"}, r.col("attnotnull"))
 		require.Equal(t, []string{"1", "2", "3"}, r.col("attnum"))
 		require.Equal(t, []string{"tag name", "basetime", "summarized"}, r.col("description"))
 		r = jdbc(t, "jdbc_columns", "pgmeta_log", "n%")
@@ -126,14 +126,11 @@ func TestMachnetMetadata(t *testing.T) {
 
 	t.Run("jdbc primary keys", func(t *testing.T) {
 		r := jdbc(t, "jdbc_primary_keys", "public", "pgmeta_tag")
-		require.Equal(t, []string{"name"}, r.col("COLUMN_NAME"))
-		require.Equal(t, []string{"pgmeta_tag_pkey"}, r.col("PK_NAME"))
-		require.Equal(t, []string{"1"}, r.col("KEY_SEQ"))
+		require.Empty(t, r.rows)
 		r = jdbc(t, "jdbc_primary_keys", "public", "pgmeta_log")
 		require.Empty(t, r.rows)
 		r = jdbc(t, "jdbc_best_row", "public", "pgmeta_tag")
-		require.Equal(t, []string{"name"}, r.col("attname"))
-		require.Equal(t, []string{"1043"}, r.col("atttypid"))
+		require.Empty(t, r.rows)
 	})
 
 	t.Run("jdbc settings and types", func(t *testing.T) {
@@ -163,12 +160,12 @@ func TestMachnetMetadata(t *testing.T) {
 		r = psql(t, "psql_d_table", "%OID%", oid)
 		require.Len(t, r.rows, 1)
 		require.Equal(t, []string{"r"}, r.col("relkind"))
-		require.Equal(t, []string{"f"}, r.col("relhasindex"))
+		require.Equal(t, []string{"t"}, r.col("relhasindex"))
 
 		r = psql(t, "psql_d_columns", "%OID%", oid)
 		require.Equal(t, []string{"name", "time", "value"}, r.col("attname"))
 		require.Equal(t, []string{"character varying(40)", "timestamp with time zone", "double precision"}, r.col("format_type"))
-		require.Equal(t, []string{"t", "f", "f"}, r.col("attnotnull"))
+		require.Equal(t, []string{"t", "t", "t"}, r.col("attnotnull"))
 
 		r = psql(t, "psql_d_table", "%OID%", "999999")
 		require.Empty(t, r.rows)
@@ -186,4 +183,43 @@ func TestMachnetMetadata(t *testing.T) {
 		require.Contains(t, r.col("rolname"), "sys")
 		require.Contains(t, r.col("rolsuper"), "t")
 	})
+}
+
+func TestMachnetCatalogAttributes(t *testing.T) {
+	ts := startMachServer(t)
+	ctx := context.Background()
+	pc := ts.pgxConnect(t, 0).PgConn()
+	query := func(sql string) metaResult {
+		t.Helper()
+		result, err := pc.Exec(ctx, sql).ReadAll()
+		require.NoError(t, err, sql)
+		require.Len(t, result, 1, sql)
+		return toMetaResult(t, result[0])
+	}
+	for _, name := range []string{"catlookup", "cattag", "catpk"} {
+		name := name
+		pc.Exec(ctx, "DROP TABLE "+name).ReadAll()
+		t.Cleanup(func() { pc.Exec(ctx, "DROP TABLE "+name).ReadAll() })
+	}
+	query("CREATE LOOKUP TABLE catlookup (id LONG PRIMARY KEY AUTO_INCREMENT, label VARCHAR(20) NOT NULL, note INTEGER)")
+	query("CREATE TAG TABLE cattag (name VARCHAR(20) PRIMARY KEY, tm DATETIME BASETIME, value DOUBLE SUMMARIZED) METADATA(site VARCHAR(20))")
+	query("CREATE TRANSACTION TABLE catpk(a INTEGER,b INTEGER,PRIMARY KEY(b,a))")
+	pk := toMetaResult(t, pc.ExecParams(ctx, metaSQL(t, "jdbc_primary_keys"), [][]byte{[]byte("sys"), []byte("catpk")}, nil, nil, nil).Read())
+	require.Equal(t, []string{"b", "a"}, pk.col("COLUMN_NAME"))
+	require.Equal(t, []string{"1", "2"}, pk.col("KEY_SEQ"))
+	a := query("select attname,attnotnull,attidentity from pg_attribute a join pg_class c on a.attrelid=c.oid where c.relname='catlookup' order by attnum")
+	require.Equal(t, []string{"id", "label", "note"}, a.col("attname"))
+	require.Equal(t, []string{"t", "t", "f"}, a.col("attnotnull"))
+	require.Equal(t, []string{"d", "", ""}, a.col("attidentity"))
+	info := query("select column_name,is_identity,identity_generation from information_schema.columns where table_name='catlookup' order by ordinal_position")
+	require.Equal(t, []string{"YES", "NO", "NO"}, info.col("is_identity"))
+	require.Equal(t, "BY DEFAULT", info.col("identity_generation")[0])
+	tag := query("select oid from pg_class where relname='cattag'")
+	require.Len(t, tag.rows, 1)
+	oid := tag.rows[0][0]
+	require.Empty(t, query("select contype from pg_constraint where conrelid="+oid).rows)
+	ix := query(dbeaverIndexes + " i.indrelid=" + oid + " ORDER BY c.relname")
+	require.ElementsMatch(t, []string{"1", "4"}, ix.col("keys"))
+	require.Equal(t, []string{"f", "f"}, ix.col("indisunique"))
+	require.Equal(t, []string{"f", "f"}, ix.col("indisprimary"))
 }

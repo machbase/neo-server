@@ -253,7 +253,7 @@ func defaultExec(sql string) (Result, error) {
 	case "create tag table t (name varchar(40) primary key, time datetime basetime, value double summarized)":
 		return &fakeResult{kind: "other"}, nil
 	}
-	return nil, &DBError{Code: 2024, Message: "Syntax error: near token (" + sql + ")."}
+	return nil, &DBError{Code: 99999, Message: "Syntax error: near token (" + sql + ")."}
 }
 
 type testServer struct {
@@ -585,7 +585,7 @@ func TestEngineError(t *testing.T) {
 	require.ErrorAs(t, err, &pe)
 	require.Equal(t, codeInternalError, pe.Code)
 	require.Contains(t, pe.Message, "Syntax error")
-	require.Equal(t, "Machbase error code 2024", pe.Detail)
+	require.Equal(t, "Machbase error code 99999", pe.Detail)
 	_, err = execSimple(conn, "select * from nothing")
 	require.Equal(t, codeUndefinedTable, pgErrCode(err))
 	// session is still usable

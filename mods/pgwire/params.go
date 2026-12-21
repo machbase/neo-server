@@ -165,6 +165,8 @@ var castTypes = map[string]uint32{
 	"timestamp with time zone":    oidTimestamptz,
 	"timestamptz":                 oidTimestamptz,
 	"date":                        oidDate,
+	"time":                        oidTime,
+	"time without time zone":      oidTime,
 	"bytea":                       oidBytea,
 	"json":                        oidJSON,
 	"jsonb":                       oidJSONB,

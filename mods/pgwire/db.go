@@ -39,7 +39,7 @@ type Result interface {
 }
 
 // Param describes a statement parameter reported by Machbase Prepare.
-// Parameters without column context are reported as STRING.
+// Native 4.0.5 reports unresolved parameters as UNKNOWN.
 type Param struct {
 	Type      api.SqlType
 	Precision int
@@ -228,6 +228,40 @@ func (c *machnetConn) Cancel(ctx context.Context) error {
 
 func (c *machnetConn) abort() {
 	_ = c.conn.Abort()
+}
+
+// Keep catalog capabilities optional for third-party DBConn implementations.
+func (c *machnetConn) catalogCapabilities() (bool, bool) {
+	return c.conn.SupportsDatabaseMetadata(), c.conn.SupportsCatalogAttributes()
+}
+
+func (s *session) catalogCapabilities() (bool, bool) {
+	if db, ok := s.db.(interface{ catalogCapabilities() (bool, bool) }); ok {
+		return db.catalogCapabilities()
+	}
+	return false, false
+}
+
+// Session SQL and diagnostics are available on native 4.0.5 connections.
+func (s *session) nativeSession() bool {
+	c, ok := s.db.(*machnetConn)
+	return ok && c.conn.SupportsCatalogAttributes()
+}
+
+// Keep the engine's calendar calculations in the same zone as the wire.
+func (c *machnetConn) setEngineZone(ctx context.Context, zone string) error {
+	if !c.conn.SupportsCatalogAttributes() {
+		return nil
+	}
+	// Only validated zone names reach this method.
+	if strings.ContainsAny(zone, "'\\") {
+		return errors.New("invalid time zone name")
+	}
+	r, err := c.Exec(ctx, "ALTER SESSION SET TIMEZONE = '"+zone+"'")
+	if err != nil {
+		return err
+	}
+	return r.Close()
 }
 
 func (c *machnetConn) Alive() bool {

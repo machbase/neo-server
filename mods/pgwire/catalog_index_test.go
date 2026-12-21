@@ -225,7 +225,7 @@ func TestIndexMetadataFallback(t *testing.T) {
 	s.db = &fakeDB{alive: true, exec: func(sql string) (Result, error) {
 		switch sql {
 		case "SELECT ID, NAME, TABLE_ID, TYPE, RDB_KIND FROM M$SYS_INDEXES":
-			return nil, &DBError{Code: 2024, Message: "Column RDB_KIND does not exist."}
+			return nil, &DBError{Code: machbaseColumnNotFoundCode, Message: "Column RDB_KIND does not exist."}
 		case "SELECT ID, NAME, TABLE_ID, TYPE FROM M$SYS_INDEXES":
 			res, _ := indexExec("SELECT ID, NAME, TABLE_ID, TYPE, RDB_KIND FROM M$SYS_INDEXES")
 			fr := res.(*fakeResult)
@@ -243,18 +243,19 @@ func TestIndexMetadataFallback(t *testing.T) {
 	_, rows = vcatQuery(t, s, "select indexrelid, indisunique from pg_index where indrelid = 31 order by indexrelid")
 	require.Equal(t, [][]any{{uint32(32), false}, {uint32(34), false}}, rows)
 
-	// Unreadable index metadata means no indexes.
+	// Metadata permission errors must not look like an empty set of indexes.
 	for _, stage := range []string{"M$SYS_INDEXES", "M$SYS_INDEX_COLUMNS"} {
 		s.db = &fakeDB{alive: true, exec: func(sql string) (Result, error) {
 			if strings.Contains(sql, stage) {
-				return nil, &DBError{Code: 2024, Message: "no privilege"}
+				return nil, &DBError{Code: 2830, Message: "no privilege"}
 			}
 			return indexExec(sql)
 		}}
-		_, rows = vcatQuery(t, s, "select indexrelid from pg_index")
-		require.Empty(t, rows, stage)
-		_, rows = vcatQuery(t, s, "select relname from pg_class where relhasindex")
-		require.Empty(t, rows, stage)
+		for _, q := range []string{"select indexrelid from pg_index", "select relname from pg_class where relhasindex"} {
+			_, e := matchCatalog(tokenize(q)).run(s, nil)
+			require.NotNil(t, e, stage)
+			require.Equal(t, "42501", e.Code, stage)
+		}
 	}
 
 	// Snapshot and column failures are errors.
@@ -308,4 +309,49 @@ func TestDBeaverIndexesWire(t *testing.T) {
 	r := conn.ExecParams(ctx, "SELECT pg_catalog.pg_get_indexdef($1)", [][]byte{[]byte("34")}, nil, nil, nil).Read()
 	require.NoError(t, r.Err)
 	require.Equal(t, [][][]byte{{[]byte("CREATE UNIQUE INDEX tx_u ON sys.tx (b, a)")}}, r.Rows)
+}
+
+// catalogDB models a 4.0.5 connection without coupling third-party DBConn
+// implementations to the native version API.
+type catalogDB struct{ *fakeDB }
+
+func (*catalogDB) catalogCapabilities() (bool, bool) { return true, true }
+
+func TestScopedIndexMetadata(t *testing.T) {
+	s := vcatSession()
+	s.db = &catalogDB{&fakeDB{alive: true, exec: func(query string) (Result, error) {
+		var rows [][]any
+		switch query {
+		case "SELECT TABLE_ID, META_TABLE_ID, COLUMN_ID, META_COLUMN_ID, COLUMN_ROLE FROM M$SYS_TAG_COLUMNS WHERE DATABASE_ID = 7":
+			rows = [][]any{{21, 22, 0, 1, "TAG_NAME"}, {21, 22, 3, 2, "METADATA"}}
+		case "SELECT ID, NAME, TABLE_ID, TYPE, RDB_KIND FROM M$SYS_INDEXES WHERE DATABASE_ID = 7":
+			rows = [][]any{{0, "LKEY", 31, 8, "PRIMARY"}, {0, "VKEY", 33, 8, "PRIMARY"},
+				{41, "__PK_IDX_DECOY", 31, 8, nil}, {42, "SITE", 22, 8, "UNIQUE"},
+				{43, "HIDDEN", 22, 8, "PRIMARY"}, {44, "PARTIAL", 22, 8, nil}}
+		case "SELECT INDEX_ID, COL_ID, ORDINAL_POSITION, TABLE_ID FROM M$SYS_INDEX_COLUMNS WHERE DATABASE_ID = 7":
+			rows = [][]any{{0, 11, 1, 31}, {0, 12, 1, 33}, {41, 19, 1, 31},
+				{42, 1, 2, 22}, {42, 2, 1, 22}, {43, 0, 1, 22}, {44, 1, 1, 22}, {44, 0, 2, 22}}
+		default:
+			t.Fatalf("unscoped query %q", query)
+		}
+		return &fakeResult{kind: "select", rows: rows}, nil
+	}}}
+	tables := []tableInfo{{id: 21, databaseID: 7, typ: 6}, {id: 31, databaseID: 7, typ: 4}, {id: 33, databaseID: 7, typ: 3}}
+	indexes, e := s.loadIndexes(tables)
+	require.Nil(t, e)
+	require.Len(t, indexes, 4)
+	again, e := s.loadIndexes(tables)
+	require.Nil(t, e)
+	require.Equal(t, indexes, again)
+	require.NotZero(t, indexes[0].oid())
+	require.NotEqual(t, indexes[0].oid(), indexes[1].oid())
+	require.NotEqual(t, indexes[0].constraintOid(), indexes[1].constraintOid())
+	require.Equal(t, "p", indexes[0].kind)
+	require.Equal(t, "p", indexes[1].kind)
+	require.Equal(t, []int64{11}, indexes[0].colIDs)
+	require.Equal(t, []int64{12}, indexes[1].colIDs)
+	require.Empty(t, indexes[2].kind)
+	require.Equal(t, int64(21), indexes[3].tableID)
+	require.Empty(t, indexes[3].kind)
+	require.Equal(t, []int64{3, 0}, indexes[3].colIDs)
 }

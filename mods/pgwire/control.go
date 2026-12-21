@@ -254,6 +254,27 @@ func loadTimeZone(name string) (*time.Location, error) {
 	case "", "local":
 		return nil, fmt.Errorf("invalid time zone %q", name)
 	}
+	if n[0] == '+' || n[0] == '-' {
+		digits := n[1:]
+		if len(digits) == 5 && digits[2] == ':' {
+			digits = digits[:2] + digits[3:]
+		}
+		if len(digits) == 2 {
+			digits += "00"
+		}
+		if len(digits) == 4 {
+			h, err1 := strconv.Atoi(digits[:2])
+			m, err2 := strconv.Atoi(digits[2:])
+			if err1 == nil && err2 == nil && h >= 0 && h < 24 && m >= 0 && m < 60 && !strings.ContainsAny(digits, "+-") {
+				off := 3600*h + 60*m
+				if n[0] == '-' {
+					off = -off
+				}
+				return time.FixedZone(n, off), nil
+			}
+		}
+		return nil, fmt.Errorf("invalid time zone %q", name)
+	}
 	return time.LoadLocation(n)
 }
 
@@ -466,7 +487,7 @@ func (s *session) parseControl(toks []token) control {
 	m := &tokenMatcher{toks: toks}
 	first, _ := m.word("begin", "start", "commit", "end", "rollback", "abort",
 		"savepoint", "release", "set", "reset", "show", "select", "deallocate", "discard",
-		"declare", "fetch", "move", "close", "unlisten")
+		"declare", "fetch", "move", "close", "unlisten", "alter")
 	switch first {
 	case "begin", "start":
 		tag := "BEGIN"
@@ -525,9 +546,31 @@ func (s *session) parseControl(toks []token) control {
 			return control{}
 		}
 		return control{kind: ctlRelease, tag: "RELEASE", name: name}
+	case "alter":
+		if !s.nativeSession() {
+			return control{}
+		}
+		if _, ok := m.word("session"); !ok {
+			return control{}
+		}
+		if _, ok := m.word("set"); !ok {
+			return control{}
+		}
+		ctl := parseSet(m)
+		if ctl.name != "timezone" && ctl.name != "standard_conforming_strings" {
+			return control{}
+		}
+		ctl.tag = "ALTER SESSION"
+		return ctl
 	case "set":
 		return parseSet(m)
 	case "reset":
+		if _, ok := m.word("time"); ok {
+			if _, ok = m.word("zone"); ok && m.done() {
+				return control{kind: ctlReset, tag: "RESET", name: "timezone"}
+			}
+			return control{}
+		}
 		if _, ok := m.word("all"); ok && m.done() {
 			return control{kind: ctlReset, tag: "RESET", name: "all"}
 		}

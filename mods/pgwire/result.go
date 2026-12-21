@@ -132,7 +132,7 @@ func (w *rowWriter) send(row []any) *pgError {
 		if w.formats != nil && w.formats[i] == pgtype.BinaryFormatCode {
 			b, err = w.bin.encode(row[i], w.oids[i])
 		} else {
-			b, err = w.text.encode(row[i])
+			b, err = w.text.encodeColumn(row[i], w.oids[i])
 		}
 		if err != nil {
 			return newError(codeInternalError, "cannot encode column %q: %v", w.cols[i].Name, err)

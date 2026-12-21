@@ -5,14 +5,16 @@ import (
 	"strings"
 )
 
-// isDDL reports whether toks start a schema statement that Machbase runs
-// only outside a transaction.
+// isDDL identifies DDL for routing and notices. The engine parses and
+// validates the entire statement before deciding its commit boundary.
 func isDDL(toks []token) bool {
 	if len(toks) < 2 || toks[0].Kind != tokWord {
 		return false
 	}
 	switch toks[0].Value {
-	case "create", "drop", "alter":
+	case "alter":
+		return toks[1].Value != "session" && toks[1].Value != "system"
+	case "create", "drop", "grant", "revoke", "truncate":
 		return true
 	}
 	return false
@@ -36,8 +38,7 @@ func isCreateTable(toks []token) bool {
 
 // rewriteCreateTable replaces the PostgreSQL column types that SQLAlchemy
 // (pandas to_sql) emits with their Machbase equivalents, for example BIGINT
-// with LONG. Types that have no lossless Machbase equivalent, such as
-// BOOLEAN or DATE, are left alone so that Machbase rejects the statement.
+// with LONG. Native types such as BOOLEAN and DATE pass through unchanged.
 func rewriteCreateTable(sql string, toks []token) string {
 	if !isCreateTable(toks) {
 		return sql
@@ -131,7 +132,10 @@ func machbaseType(toks []token, i int) (string, int) {
 		if punct(k, "(") && k+2 < len(toks) && toks[k+1].Kind == tokNumber && punct(k+2, ")") {
 			k += 3
 		}
-		if (word(k, "with") || word(k, "without")) && word(k+1, "time") && word(k+2, "zone") {
+		if word(k, "without") && word(k+1, "time") && word(k+2, "zone") {
+			return "", i
+		}
+		if word(k, "with") && word(k+1, "time") && word(k+2, "zone") {
 			k += 3
 		}
 		return "DATETIME", k
@@ -139,15 +143,44 @@ func machbaseType(toks []token, i int) (string, int) {
 	return "", i
 }
 
-// runDDLInTx runs a schema statement inside an explicit transaction block.
-// Machbase executes DDL only outside its transactions and never rolls it
-// back. When the transaction has no pending writes and no open cursors, the
-// listener ends the empty engine transaction, runs the statement and starts
-// a new engine transaction, so that clients that wrap DDL in a transaction
-// (SQLAlchemy, pandas to_sql) work. Otherwise run is called as is and
-// Machbase rejects the statement.
-func (s *session) runDDLInTx(run func() *pgError) *pgError {
-	if s.tx != txActive || s.writes > s.ddlWrites || s.hasOpenCursors() {
+// The original 4.0.5 client also exposes the same version boundary through
+// SupportsCatalogAttributes. Older servers still require the legacy workaround.
+func (c *machnetConn) supportsImplicitDDL() bool {
+	if v, ok := any(c.conn).(interface{ SupportsImplicitDDL() bool }); ok {
+		return v.SupportsImplicitDDL()
+	}
+	return c.conn.SupportsCatalogAttributes()
+}
+
+func (s *session) engineCommitsDDL() bool {
+	c, ok := s.db.(interface{ supportsImplicitDDL() bool })
+	return ok && c.supportsImplicitDDL()
+}
+
+// Never roll back a client transaction on a server that owns the DDL boundary.
+// Keep the guard for legacy savepoints and suspended portals.
+func (s *session) runDDLInTx(toks []token, run func() *pgError) *pgError {
+	if s.tx != txActive {
+		return run()
+	}
+	if len(s.savepoints) > 0 {
+		return newError(codeActiveSQLTransaction, "Cannot execute DDL while a savepoint is active.")
+	}
+	if s.hasOpenCursors() {
+		return newError(codeActiveSQLTransaction, "Cannot execute DDL while a cursor is open.")
+	}
+	if s.engineCommitsDDL() {
+		perr := run()
+		if perr != nil && !perr.Fatal && perr.Code != codeSyntaxError && perr.Code != codeActiveSQLTransaction {
+			perr.Hint = "Changes before DDL may already be committed. Check the database before retrying."
+		}
+		return perr
+	}
+	// TRUNCATE and privileges used the normal execution path on legacy engines.
+	if toks[0].Value == "truncate" || toks[0].Value == "grant" || toks[0].Value == "revoke" {
+		return run()
+	}
+	if s.writes > s.ddlWrites {
 		return run()
 	}
 	if perr := s.execEngineSilent("ROLLBACK"); perr != nil {
