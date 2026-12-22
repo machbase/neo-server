@@ -97,29 +97,37 @@ func SplitSqlStatements(reader io.Reader) ([]*SqlStatement, error) {
 	statementEndLine := 1
 	commentStartLine := 1
 
+	// endComment adds the single-line comment that ends on the current line.
+	endComment := func() error {
+		inSingleLineComment = false
+		commentText := commentBuffer.String()
+		if isStatementEnvComment(commentText) && len(strings.TrimSpace(buffer.String())) > 0 {
+			statements = append(statements, newSqlStatement(strings.TrimRight(buffer.String(), " \t\r\n"), statementStartLine, statementEndLine, env))
+			buffer.Reset()
+		}
+		if newEnv, err := ParseStatementEnv(env, commentText); err != nil {
+			return fmt.Errorf("line %d: %w", lineNumber, err)
+		} else {
+			env = newEnv
+		}
+		statements = append(statements, &SqlStatement{
+			Text:      commentText,
+			BeginLine: commentStartLine,
+			EndLine:   lineNumber,
+			IsComment: true,
+			Env:       env,
+		})
+		return nil
+	}
+
 	for scanner.Scan() {
 		char := scanner.Text()
 
 		if inSingleLineComment {
 			if char == "\n" {
-				inSingleLineComment = false
-				commentText := commentBuffer.String()
-				if isStatementEnvComment(commentText) && len(strings.TrimSpace(buffer.String())) > 0 {
-					statements = append(statements, newSqlStatement(strings.TrimRight(buffer.String(), " \t\r\n"), statementStartLine, statementEndLine, env))
-					buffer.Reset()
+				if err := endComment(); err != nil {
+					return nil, err
 				}
-				if newEnv, err := ParseStatementEnv(env, commentText); err != nil {
-					return nil, fmt.Errorf("line %d: %w", lineNumber, err)
-				} else {
-					env = newEnv
-				}
-				statements = append(statements, &SqlStatement{
-					Text:      commentText,
-					BeginLine: commentStartLine,
-					EndLine:   lineNumber,
-					IsComment: true,
-					Env:       env,
-				})
 				lineNumber++
 				if strings.TrimSpace(buffer.String()) == "" {
 					statementStartLine = lineNumber
@@ -194,6 +202,13 @@ func SplitSqlStatements(reader io.Reader) ([]*SqlStatement, error) {
 			if !strings.ContainsAny(char, " \t\r\n") {
 				statementEndLine = lineNumber
 			}
+		}
+	}
+
+	// A comment on the last line ends with the text, not with a newline.
+	if inSingleLineComment {
+		if err := endComment(); err != nil {
+			return nil, err
 		}
 	}
 
