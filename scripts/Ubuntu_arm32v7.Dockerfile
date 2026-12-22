@@ -22,7 +22,7 @@ RUN apt-get update && \
     apt-get install -y build-essential && \
     apt-get install -y wget curl tar gzip && \
     echo "Install Go" && \
-    wget -L https://go.dev/dl/go1.24.5.linux-armv6l.tar.gz -O /tmp/go.tar.gz && \
+    wget -L https://go.dev/dl/go1.26.12.linux-armv6l.tar.gz -O /tmp/go.tar.gz && \
     tar -C /usr/local -xzf /tmp/go.tar.gz && \
     rm -f /tmp/go.tar.gz
 

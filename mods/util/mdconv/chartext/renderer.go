@@ -139,7 +139,7 @@ func defaultRenderConfig(darkMode bool) renderConfig {
 		Renderer:   "canvas",
 		Loader:     "auto",
 		EchartsSrc: "/web/echarts/echarts.min.js",
-		CdnSrc:     "https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js",
+		CdnSrc:     "https://cdn.jsdelivr.net/npm/echarts@6.1.0/dist/echarts.min.js",
 		ThemeSrcs:  themeSrcs,
 	}
 }
