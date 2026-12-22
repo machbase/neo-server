@@ -322,6 +322,7 @@ func TestSQLStatementTypeString(t *testing.T) {
 		{name: "cte", in: SQLStatementTypeCommonTableExpression, want: "CTE"},
 		{name: "explain", in: SQLStatementTypeExplain, want: "EXPLAIN"},
 		{name: "show", in: SQLStatementTypeShow, want: "SHOW"},
+		{name: "list", in: SQLStatementTypeList, want: "LIST"},
 		{name: "other", in: SQLStatementTypeOther, want: "OTHER"},
 		{name: "unknown", in: SQLStatementType(-1), want: "OTHER"},
 	}
@@ -331,6 +332,13 @@ func TestSQLStatementTypeString(t *testing.T) {
 			require.Equal(t, tc.want, tc.in.String())
 		})
 	}
+}
+
+func TestDetectSQLStatementTypeFetch(t *testing.T) {
+	require.Equal(t, SQLStatementTypeList, DetectSQLStatementType("list stage SYS.ST"))
+	require.True(t, SQLStatementTypeList.IsFetch())
+	require.False(t, SQLStatementTypeShow.IsFetch())
+	require.Equal(t, "2 rows selected.", MakeUserMessage(SQLStatementTypeList, 2))
 }
 
 func TestColumnTypesToDataTypes(t *testing.T) {

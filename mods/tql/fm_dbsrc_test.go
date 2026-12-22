@@ -66,6 +66,7 @@ func TestValidateSqlVerbForSink(t *testing.T) {
 	require.NoError(t, validateSqlVerbForSink("update t set v = 1"))
 	require.NoError(t, validateSqlVerbForSink("delete from t"))
 	require.NoError(t, validateSqlVerbForSink("show tables"))
+	require.Error(t, validateSqlVerbForSink("LIST STAGE SYS.ST"))
 
 	err := validateSqlVerbForSink("select * from t")
 	require.Error(t, err)

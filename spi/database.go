@@ -237,6 +237,7 @@ const (
 	SQLStatementTypeCommonTableExpression
 	SQLStatementTypeExplain
 	SQLStatementTypeShow
+	SQLStatementTypeList
 )
 
 func (st SQLStatementType) String() string {
@@ -263,6 +264,8 @@ func (st SQLStatementType) String() string {
 		return "EXPLAIN"
 	case SQLStatementTypeShow:
 		return "SHOW"
+	case SQLStatementTypeList:
+		return "LIST"
 	default:
 		return "OTHER"
 	}
@@ -295,6 +298,8 @@ func DetectSQLStatementType(sqlText string) SQLStatementType {
 		return SQLStatementTypeCommonTableExpression
 	case "SHOW":
 		return SQLStatementTypeShow
+	case "LIST": // LIST STAGE
+		return SQLStatementTypeList
 	case "EXPLAIN":
 		return SQLStatementTypeExplain
 	default:
@@ -303,7 +308,7 @@ func DetectSQLStatementType(sqlText string) SQLStatementType {
 }
 
 func (st SQLStatementType) IsFetch() bool {
-	return st == SQLStatementTypeSelect || st == SQLStatementTypeDescribe || st == SQLStatementTypeCommonTableExpression
+	return st == SQLStatementTypeSelect || st == SQLStatementTypeDescribe || st == SQLStatementTypeCommonTableExpression || st == SQLStatementTypeList
 }
 
 func SqlTidy(sqlTextLines ...string) string {
@@ -533,7 +538,7 @@ func MakeUserMessage(smtType SQLStatementType, rowsCount int64) string {
 		rowsObj = fmt.Sprintf("%d rows", rowsCount)
 	}
 	switch smtType {
-	case SQLStatementTypeSelect, SQLStatementTypeDescribe, SQLStatementTypeCommonTableExpression:
+	case SQLStatementTypeSelect, SQLStatementTypeDescribe, SQLStatementTypeCommonTableExpression, SQLStatementTypeList:
 		return fmt.Sprintf("%s selected.", rowsObj)
 	case SQLStatementTypeInsert:
 		return fmt.Sprintf("%s inserted.", rowsObj)

@@ -851,7 +851,8 @@ func isSQLStatementStart(tok string) bool {
 		spi.SQLStatementTypeAlter,
 		spi.SQLStatementTypeDescribe,
 		spi.SQLStatementTypeCommonTableExpression,
-		spi.SQLStatementTypeShow:
+		spi.SQLStatementTypeShow,
+		spi.SQLStatementTypeList:
 		return true
 	default:
 		return false
