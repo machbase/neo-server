@@ -35,7 +35,7 @@ RUN export DEBIAN_FRONTEND=noninteractive && \
     echo "Building for architecture: $ARCH" && \
     echo "Install Go" && \
     curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 \
-    https://go.dev/dl/go1.24.5.linux-$ARCH.tar.gz -o /tmp/go.tar.gz && \
+    https://go.dev/dl/go1.26.12.linux-$ARCH.tar.gz -o /tmp/go.tar.gz && \
     tar -C /usr/local -xzf /tmp/go.tar.gz && \
     rm -f /tmp/go.tar.gz
 
