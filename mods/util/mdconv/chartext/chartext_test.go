@@ -103,7 +103,7 @@ func TestHTMLRendererRegisterAndRender(t *testing.T) {
 	require.Contains(t, html, `/web/echarts/themes/dark.js`)
 	require.Contains(t, html, `/web/echarts/echarts-gl.min.js`)
 	require.Contains(t, html, `/web/echarts/echarts-wordcloud.min.js`)
-	require.Contains(t, html, `cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js`)
+	require.Contains(t, html, `cdn.jsdelivr.net/npm/echarts@6.1.0/dist/echarts.min.js`)
 	require.Contains(t, html, `__chartextEchartsLoaderPromises`)
 	require.Contains(t, html, `__ensureThemeAssets`)
 	require.Contains(t, html, `echarts.init`)
