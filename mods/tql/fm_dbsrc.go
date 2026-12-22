@@ -438,6 +438,8 @@ loop:
 	stmtType := spi.DetectSQLStatementType(sqlText)
 	runtime.LogInfo("╭─", prompt, sqlText)
 	switch {
+	case isStageQuery(sqlText):
+		resultMsg = sqlQuery(x, stmtType, conn, sqlText, observed, tick, sqlParams...)
 	case stmtType == spi.SQLStatementTypeShow:
 		resultMsg = sqlShow(x, conn, sqlText)
 	case stmtType == spi.SQLStatementTypeDescribe:
@@ -588,6 +590,20 @@ func sqlExplain(node *Node, conn *sql.Conn, sqlText string, observed *SQLObserva
 		return nil
 	})
 	return resultMsg
+}
+
+// isStageQuery reports SHOW STAGES and DESC STAGE <name>, which the engine answers itself.
+// Every other SHOW and DESC is a neo-shell command.
+func isStageQuery(sqlText string) bool {
+	toks := strings.Fields(strings.TrimRight(strings.TrimSpace(sqlText), "; \t\r\n"))
+	switch spi.DetectSQLStatementType(sqlText) {
+	case spi.SQLStatementTypeShow:
+		return len(toks) == 2 && strings.EqualFold(toks[1], "STAGES")
+	case spi.SQLStatementTypeDescribe: // DESC STAGE alone describes a table named STAGE
+		return len(toks) == 3 && strings.EqualFold(toks[1], "STAGE")
+	default:
+		return false
+	}
 }
 
 func sqlShow(node *Node, conn *sql.Conn, text string) string {

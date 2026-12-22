@@ -73,4 +73,10 @@ func TestHttpQueryStageRows(t *testing.T) {
 
 	tql := do(http.MethodPost, "/web/api/tql", "SQL(`LIST STAGE SYS.HTTP_ROWS_ST`)\nJSON()")
 	require.Equal(t, []any{"logs/x.csv", "y.csv"}, paths(tql))
+	// the SQL editor runs its statements through TQL
+	tql = do(http.MethodPost, "/web/api/tql", "SQL(`SHOW STAGES`)\nJSON()")
+	require.Equal(t, stages.Data, tql.Data)
+	tql = do(http.MethodPost, "/web/api/tql", "SQL(`DESC STAGE SYS.HTTP_ROWS_ST`)\nJSON()")
+	require.Len(t, tql.Data.Rows, 1)
+	require.Contains(t, tql.Data.Rows[0], "HTTP_ROWS_ST")
 }
