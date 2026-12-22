@@ -144,6 +144,43 @@ func TestSplitSqlStatementsSingleLine(t *testing.T) {
 	}
 }
 
+func TestSplitSqlStatementsCommentOnLastLine(t *testing.T) {
+	comment := func(text string, line int) *SqlStatement {
+		return &SqlStatement{Text: text, BeginLine: line, EndLine: line, IsComment: true, Env: &SqlStatementEnv{}}
+	}
+	selectOne := func(text string, begin, end int) *SqlStatement {
+		return &SqlStatement{Text: text, BeginLine: begin, EndLine: end, StmtType: "select", Env: &SqlStatementEnv{}}
+	}
+	tests := []struct {
+		name   string
+		input  string
+		expect []*SqlStatement
+	}{
+		{"comment only", "-- test", []*SqlStatement{comment("-- test", 1)}},
+		{"comment only, newline", "-- test\n", []*SqlStatement{comment("-- test", 1)}},
+		{"after a statement", "SELECT 1;\n-- note", []*SqlStatement{selectOne("SELECT 1;", 1, 1), comment("-- note", 2)}},
+		{"after a statement, CRLF", "SELECT 1;\r\n-- note", []*SqlStatement{selectOne("SELECT 1;", 1, 1), comment("-- note", 2)}},
+		{"slashes", "SELECT 1;\n// note", []*SqlStatement{selectOne("SELECT 1;", 1, 1), comment("// note", 2)}},
+		{"after an open statement", "SELECT 1 -- note", []*SqlStatement{comment("-- note", 1), selectOne("SELECT 1 ", 1, 1)}},
+		{"dashes in a string", "SELECT '--a';", []*SqlStatement{selectOne("SELECT '--a';", 1, 1)}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			statements, err := SplitSqlStatements(strings.NewReader(tc.input))
+			require.NoError(t, err)
+			require.EqualValues(t, tc.expect, statements)
+		})
+	}
+
+	env, err := SplitSqlStatements(strings.NewReader("SELECT 1;\n-- env: use=mydb"))
+	require.NoError(t, err)
+	require.Len(t, env, 2)
+	require.Equal(t, "mydb", env[1].Env.Use)
+
+	_, err = SplitSqlStatements(strings.NewReader("SELECT 1;\n-- env: named.d=datetime('x'"))
+	require.Error(t, err)
+}
+
 func TestSplitSqlStatementsDoubleDashFlags(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -307,6 +344,7 @@ func TestSplitSqlStatementsEnv(t *testing.T) {
 				{BeginLine: 1, EndLine: 1, IsComment: true, Text: "-- env: named.name=my-car named.value=1.5432", Env: &SqlStatementEnv{Named: map[string]string{"name": "my-car", "value": "1.5432"}}},
 				{BeginLine: 2, EndLine: 2, IsComment: false, Text: "INSERT INTO example VALUES(:name, now, :value);", StmtType: "insert", Env: &SqlStatementEnv{Named: map[string]string{"name": "my-car", "value": "1.5432"}}},
 				{BeginLine: 3, EndLine: 3, IsComment: false, Text: "SELECT * FROM example WHERE name = :name;", StmtType: "select", Env: &SqlStatementEnv{Named: map[string]string{"name": "my-car"}}},
+				{BeginLine: 4, EndLine: 4, IsComment: true, Text: "-- env: reset", Env: &SqlStatementEnv{}},
 			},
 		},
 		{
