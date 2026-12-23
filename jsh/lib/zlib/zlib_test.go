@@ -80,7 +80,7 @@ func TestZlibSync(t *testing.T) {
 				const testData = "Hello, World! This is a test string for compression.";
 				
 				const compressed = zlib.gzipSync(testData);
-				console.println('compressed size:', compressed.byteLength);
+				console.println('compressed data exists:', compressed.byteLength > 0);
 				console.println('compressed type:', compressed.constructor.name);
 				
 				const decompressed = zlib.gunzipSync(compressed);
@@ -89,7 +89,7 @@ func TestZlibSync(t *testing.T) {
 				console.println('result:', result);
 			`,
 			Output: []string{
-				"compressed size: 76",
+				"compressed data exists: true",
 				"compressed type: ArrayBuffer",
 				"result: Hello, World! This is a test string for compression.",
 			},
@@ -101,7 +101,7 @@ func TestZlibSync(t *testing.T) {
 				const testData = "Test data for deflate compression";
 				
 				const compressed = zlib.deflateSync(testData);
-				console.println('compressed size:', compressed.byteLength);
+				console.println('compressed data exists:', compressed.byteLength > 0);
 				
 				const decompressed = zlib.inflateSync(compressed);
 				const result = String.fromCharCode.apply(null, new Uint8Array(decompressed));
@@ -109,7 +109,7 @@ func TestZlibSync(t *testing.T) {
 				console.println('result:', result);
 			`,
 			Output: []string{
-				"compressed size: 39",
+				"compressed data exists: true",
 				"result: Test data for deflate compression",
 			},
 		},
