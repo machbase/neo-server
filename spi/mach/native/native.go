@@ -1,4 +1,4 @@
 package native
 
-var GitHash = "9d39204"
-var Version = "8.5.11"
+// Version is injected at build time from magefiles/neo-engine-version.txt.
+var Version = "unknown"
