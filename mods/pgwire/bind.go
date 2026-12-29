@@ -326,11 +326,7 @@ func (s *session) bindArg(idx int, v any, srcOID uint32, target Param) (BindArg,
 		// context such as "time BETWEEN ? AND ?".
 		return BindArg{Type: api.SqlTypeDatetime, Value: val}, nil
 	case string:
-		if srcOID == oidUnspecified || srcOID == oidUnknown {
-			if t, ok := parsePgTimestampWithZone(val); ok {
-				return BindArg{Type: api.SqlTypeDatetime, Value: t}, nil
-			}
-		}
+		// The engine infers DATETIME placeholders and parses RFC 3339 itself.
 		return BindArg{Type: api.SqlTypeString, Value: val}, nil
 	case []byte:
 		return BindArg{Type: api.SqlTypeString, Value: string(val)}, nil

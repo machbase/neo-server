@@ -80,14 +80,14 @@ TLS uses the server certificate of machbase-neo. Only protocol 3.0 is supported.
   `"$user"`, the login user name (case-insensitive, quoted or not), or
   `public` (an alias of the login user's schema); additional entries after it
   are accepted and ignored. Other values fail with `0A000`.
-- On native 4.0.5 the listener enables standard conforming strings and
+- The listener enables standard conforming strings and
   detailed engine diagnostics before accepting queries. Use `E'...'` for
   escaped literals. The listener requires standard conforming strings to stay
   on. `SET TIME ZONE` and `ALTER SESSION SET TIMEZONE='Asia/Seoul'` update
   the engine and the reported session zone together. Resetting the zone
   restores UTC. Errors carry the engine SQLSTATE and character position when
   available. DETAIL preserves the numeric code, column and parameter numbers.
-- When the engine supports native cancellation, `statement_timeout` is supported (startup parameter, `SET`, `RESET`,
+- `statement_timeout` is supported (startup parameter, `SET`, `RESET`,
   `SHOW`). A bare number is milliseconds; units `us`, `ms`, `s`, `min`, `h`,
   `d` are accepted. A statement (including COPY) running longer is canceled
   with `57014` "canceling statement due to statement timeout"; the session
@@ -122,16 +122,14 @@ TLS uses the server certificate of machbase-neo. Only protocol 3.0 is supported.
 
 `?` inside string literals, quoted identifiers, and comments is left untouched.
 
-For native 4.0.5, bind concrete types for parameters with no SQL context.
+Bind concrete types for parameters with no SQL context.
 For example, two JDBC setInt calls on `SELECT ? + ?` return an int8 result.
 Use setNull with a specific type for a typed NULL. Unresolved NULL inputs
 can produce `42P18`. Prefer the default extended query mode for typed binds.
 
 For a BOOLEAN column, integer parameters (int2, int4 and int8) can supply
-0 for false or 1 for true on engines supporting integer BOOLEAN input.
-Other integers, floating point and numeric parameters are rejected. BOOLEAN
-results retain OID 16. Use a boolean parameter when connecting to an older
-engine.
+0 for false or 1 for true. Other integers, floating point and numeric
+parameters are rejected. BOOLEAN results retain OID 16.
 
 Empty VARCHAR and binary binds remain distinct from NULL. A storage type
 that cannot represent an empty value can return error 2233. In simple mode
@@ -167,10 +165,8 @@ block fail with "LOG writes require auto-commit" (2387), and writes to TAG /
 LOOKUP / VOLATILE tables fail with 2388. The listener tracks the
 PostgreSQL transaction status (idle / in transaction / failed): after an error
 further statements fail with `25P02`, and `COMMIT` of a failed transaction
-rolls back. Native 4.0.5 runs SAVEPOINT, RELEASE and ROLLBACK TO on
-the engine, including after writes. On older servers the listener tracks
-savepoints locally and rejects ROLLBACK TO after a possible write with
-`0A000`. Cursors without `HOLD` are closed at transaction
+rolls back. SAVEPOINT, RELEASE and ROLLBACK TO run on the engine,
+including after writes. Cursors without `HOLD` are closed at transaction
 end.
 
 In autocommit mode every `INSERT` into a TRANSACTION table commits on its own,
@@ -179,7 +175,7 @@ which limits row-by-row loading to about 1.6k rows/s; wrap batches in
 autocommit mode (`isolation_level="AUTOCOMMIT"` in SQLAlchemy,
 `autocommit=True` in psycopg, `setAutoCommit(true)` in JDBC).
 
-With a 4.0.5 engine, executing schema DDL, including `TRUNCATE`, `GRANT`
+Executing schema DDL, including `TRUNCATE`, `GRANT`
 and `REVOKE`, implicitly commits prior writes. The engine performs this
 commit before checking object existence and privileges. Even if a duplicate
 table or a permission error follows, the prior writes remain committed.
@@ -190,9 +186,7 @@ After successful DDL the connection stays in a transaction block. The next
 `ROLLBACK` undoes only later DML. `now()` still denotes the original
 `BEGIN` time. A warning (01000) accompanies successful DDL in a block.
 After a DDL error, roll back the failed block and check the schema and
-committed data before retrying. On 4.0.4 and older engines the listener
-retains its compatibility path for schema statements before any write.
-Run migrations separately when atomic rollback of a batch is required.
+committed data before retrying. Run migrations separately when atomic rollback of a batch is required.
 
 ## Cursors and streaming
 
@@ -252,8 +246,10 @@ df.to_sql("example", engine, if_exists="append", index=False)
 `CREATE TABLE` it emits creates a Machbase TRANSACTION table; the listener
 rewrites the PostgreSQL column types: `BIGINT` → `LONG`, `SMALLINT` → `SHORT`,
 `REAL` → `FLOAT`, `DOUBLE PRECISION` / `FLOAT(p>24)` → `DOUBLE`,
-`TIMESTAMP [WITH|WITHOUT TIME ZONE]` → `DATETIME`; `TEXT`, `VARCHAR(n)`,
-`INTEGER` are native. The 4.0.5 engine accepts BOOLEAN, DATE and TIME directly.
+`TIMESTAMP[(p)]`, `TIMESTAMP[(p)] WITH TIME ZONE` and `TIMESTAMPTZ[(p)]` →
+`DATETIME`; `TEXT`, `VARCHAR(n)`, `INTEGER`, BOOLEAN, DATE, TIME and
+`TIMESTAMP WITHOUT TIME ZONE` (a zone-less LOCAL TIMESTAMP column) are
+native.
 Unsupported column types such as BYTEA can cause CREATE to fail. With
 `if_exists="replace"`, a previous DROP remains effective even if CREATE
 or INSERT fails. Check the target column types before replacing a table.
@@ -338,12 +334,12 @@ the listener uses and their array types. `pg_description`, `pg_attrdef`, and
 Internal catalog types (`aclitem[]`, `xid`, `regproc`, `pg_node_tree`,
 `anyarray`) are returned as `text`.
 
-Indexes and keys are read from the current database. On Native 4.0.5,
+Indexes and keys are read from the current database.
 `M$SYS_INDEXES.RDB_KIND` distinguishes primary, unique and ordinary indexes.
 The listener joins index columns by table and index ID, in key order.
 It retains unique nonzero index OIDs where possible and assigns distinct
 OIDs to Cluster indexes that share ID zero. Primary and unique keys appear
-in `pg_constraint` as well as `pg_index`. Older engines use legacy metadata.
+in `pg_constraint` as well as `pg_index`.
 
 TAG indexes appear on the user table only when every indexed column maps
 through `M$SYS_TAG_COLUMNS`. The internal META key is hidden. A tag name can
@@ -542,8 +538,8 @@ Host=127.0.0.1;Port=5655;Username=sys;Password=manager;Database=machbase;Server 
 Grafana: add a PostgreSQL data source (host `host:5655`, database `machbase`,
 TLS mode `disable` for loopback or a TLS certificate for remote access) and
 write queries in Code mode with Machbase SQL. `$__timeFilter()` and
-`$__timeFrom()` expand to RFC 3339 strings that Machbase does not accept; use
-the nanosecond epoch macros instead:
+`$__timeFrom()` expand to RFC 3339 strings, which the engine parses for
+DATETIME columns. The nanosecond epoch macros work as well:
 
 ```sql
 SELECT time, value FROM example
@@ -567,10 +563,7 @@ The Npgsql and Grafana checks run as Docker tests (`TestDockerNpgsql`,
 - `CancelRequest` is supported (pgx context cancel, JDBC `Statement.cancel`,
   psycopg `cancel()`) with the engine's native cancellation: the session's
   cancel key and request id are sent on a separate socket, without another
-  login or retained password. With an engine that does not negotiate native
-  cancellation the listener sends a `0A000` notice at login, ignores
-  CancelRequest, returns false for `pg_cancel_backend()`, and rejects positive
-  `statement_timeout` values with `0A000`.
+  login or retained password.
 - When the client connection is lost (EOF or socket error), the running
   statement is canceled and the engine connection is closed; messages not yet
   processed are discarded. A `Terminate` message is processed in order, after
@@ -654,5 +647,3 @@ Server memory stays flat while streaming results.
 - `to_sql` creates TRANSACTION tables only, and only with the column types
   listed in [Client examples](#client-examples).
 - Machbase `APPEND` is exposed only through `COPY FROM STDIN`.
-- Grafana `$__timeFilter()` / `$__timeFrom()` produce RFC 3339 strings that the
-  engine does not parse; use the `$__unixEpochNano*` macros.

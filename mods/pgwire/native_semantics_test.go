@@ -286,3 +286,40 @@ func TestNativeLocalTimestamp(t *testing.T) {
 		require.Equal(t, []byte{255, 255, 255, 255, 255, 255, 255, 255}, b.Rows[0][0])
 	}
 }
+
+func TestNativeZonedTextParams(t *testing.T) {
+	ts := startMachServer(t)
+	c := ts.pgxConnect(t, 0).PgConn()
+	ctx := testCtx(t)
+	_, err := execSimple(c, "CREATE TABLE pgztext(id INTEGER, s VARCHAR(40), d DATETIME)")
+	require.NoError(t, err)
+	defer execSimple(c, "DROP TABLE pgztext")
+	exec := func(t *testing.T, q string, args ...string) *pgconn.Result {
+		t.Helper()
+		vals := make([][]byte, len(args))
+		for i, a := range args {
+			vals[i] = []byte(a)
+		}
+		r := c.ExecParams(ctx, q, vals, nil, nil, nil).Read()
+		require.NoError(t, r.Err, q)
+		return r
+	}
+	texts := []string{"2024-01-01T00:00:00Z", "2024-01-01 09:00:00+09", "2024-01-01T09:00:00+09:00"}
+	for i, s := range texts {
+		exec(t, "INSERT INTO pgztext VALUES($1,$2,$3)", string(rune('1'+i)), s, s)
+	}
+	r := exec(t, "SELECT s FROM pgztext ORDER BY id")
+	require.Len(t, r.Rows, len(texts))
+	for i, s := range texts {
+		require.Equal(t, s, string(r.Rows[i][0]))
+	}
+	require.Equal(t, "2024-01-01 09:00:00+09", string(exec(t, "SELECT $1", texts[1]).Rows[0][0]))
+	require.Equal(t, "1", string(exec(t, "SELECT COUNT(*) FROM pgztext WHERE s = $1", texts[0]).Rows[0][0]))
+	require.Equal(t, "3", string(exec(t, "SELECT COUNT(*) FROM pgztext WHERE d = $1", texts[0]).Rows[0][0]))
+	require.Equal(t, "3", string(exec(t, "SELECT COUNT(*) FROM pgztext WHERE d BETWEEN $1 AND $2",
+		"2023-12-31T23:59:59Z", "2024-01-01T09:00:01+09:00").Rows[0][0]))
+	require.Equal(t, "0", string(exec(t, "SELECT COUNT(*) FROM pgztext WHERE d > $1", texts[2]).Rows[0][0]))
+	// Grafana $__timeFilter() expands to RFC 3339 literals.
+	require.Equal(t, "3", string(exec(t,
+		"SELECT COUNT(*) FROM pgztext WHERE d BETWEEN '2023-12-31T23:59:59Z' AND '2024-01-01T09:00:00+09:00'").Rows[0][0]))
+}

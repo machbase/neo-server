@@ -850,7 +850,7 @@ func TestBindArg(t *testing.T) {
 		{v: "{1,2}", target: api.SqlTypeInt32Array, want: BindArg{api.SqlTypeInt32Array, "[1,2]"}},
 		{v: []any{int64(1), nil}, target: api.SqlTypeInt64Array, want: BindArg{api.SqlTypeInt64Array, "[1,NULL]"}},
 		{v: "2024-01-02 03:04:05+09", src: oidUnspecified, target: api.SqlTypeString,
-			want: BindArg{api.SqlTypeDatetime, time.Date(2024, 1, 1, 18, 4, 5, 0, time.UTC)}},
+			want: BindArg{api.SqlTypeString, "2024-01-02 03:04:05+09"}},
 		{v: "2024-01-02 03:04:05+09", src: oidText, target: api.SqlTypeString,
 			want: BindArg{api.SqlTypeString, "2024-01-02 03:04:05+09"}},
 		{v: int64(5), target: api.SqlTypeString, want: BindArg{api.SqlTypeString, "5"}},

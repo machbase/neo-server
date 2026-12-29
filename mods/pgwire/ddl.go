@@ -139,6 +139,12 @@ func machbaseType(toks []token, i int) (string, int) {
 			k += 3
 		}
 		return "DATETIME", k
+	case "timestamptz":
+		k := i + 1
+		if punct(k, "(") && k+2 < len(toks) && toks[k+1].Kind == tokNumber && punct(k+2, ")") {
+			k += 3
+		}
+		return "DATETIME", k
 	}
 	return "", i
 }
