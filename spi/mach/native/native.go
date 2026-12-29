@@ -1,3 +1,4 @@
 package native
 
-var Version = "8.7"
+// Version is injected at build time from magefiles/neo-engine-version.txt.
+var Version = "unknown"
