@@ -237,7 +237,9 @@ func (req *QueryRequest) Execute(ctx context.Context, w io.Writer, hook *QueryHo
 	ctx = context.WithValue(ctx, client.MetaKey, &meta)
 
 	params, _ := req.Params.([]any)
-	if !stmtType.IsFetch() {
+	// The engine answers SHOW (e.g. SHOW STAGES) with a result set. IsFetch() leaves it out
+	// because TQL runs SHOW as a neo-shell command.
+	if !stmtType.IsFetch() && stmtType != spi.SQLStatementTypeShow {
 		result, err := conn.ExecContext(ctx, req.SqlText, params...)
 		if err != nil {
 			if hook.SetStatusCode != nil {
