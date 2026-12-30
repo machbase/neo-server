@@ -61,11 +61,21 @@ func TestSplitExplainSQLText(t *testing.T) {
 	}
 }
 
+func TestIsStageQuery(t *testing.T) {
+	for _, sqlText := range []string{"SHOW STAGES", " show stages; ", "DESC STAGE SYS.ST", "describe stage ST"} {
+		require.True(t, isStageQuery(sqlText), sqlText)
+	}
+	for _, sqlText := range []string{"", "SHOW TABLES", "SHOW TABLE STAGES", "DESC STAGE", "DESC STAGES", "LIST STAGE ST", "SELECT STAGES"} {
+		require.False(t, isStageQuery(sqlText), sqlText)
+	}
+}
+
 func TestValidateSqlVerbForSink(t *testing.T) {
 	require.NoError(t, validateSqlVerbForSink("insert into t values(1)"))
 	require.NoError(t, validateSqlVerbForSink("update t set v = 1"))
 	require.NoError(t, validateSqlVerbForSink("delete from t"))
 	require.NoError(t, validateSqlVerbForSink("show tables"))
+	require.Error(t, validateSqlVerbForSink("LIST STAGE SYS.ST"))
 
 	err := validateSqlVerbForSink("select * from t")
 	require.Error(t, err)
